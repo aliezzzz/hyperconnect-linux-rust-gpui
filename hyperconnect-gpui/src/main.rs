@@ -12,9 +12,10 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, ExternalPaths, IntoElement, ParentElement,
-    PathPromptOptions, Render, SharedString, Stateful, StatefulInteractiveElement, Styled,
-    SystemNotification, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    AnyElement, App, Bounds, Context, Decorations, Div, ExternalPaths, IntoElement, MouseButton,
+    ParentElement, PathPromptOptions, Render, SharedString, Stateful, StatefulInteractiveElement,
+    Styled, SystemNotification, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb,
+    size,
 };
 use gpui_platform::application;
 use model::{AccountStatus, Device, FeatureSettings, Transfer, format_size};
@@ -448,36 +449,93 @@ impl Root {
         cx.open_with_system(Path::new(path));
     }
 
-    fn render_root(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_root(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let client_decorations = matches!(window.window_decorations(), Decorations::Client { .. });
         div()
             .flex()
+            .flex_col()
             .size_full()
             .bg(rgb(APP_BG))
             .text_color(rgb(TEXT))
-            .child(self.sidebar(cx))
+            .when(client_decorations, |this| {
+                this.child(self.titlebar(window, cx))
+            })
             .child(
                 div()
                     .flex()
-                    .flex_col()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(self.sidebar(cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(self.content(cx))
+                            .when_some(self.toast.clone(), |this, toast| {
+                                this.child(
+                                    div()
+                                        .mx_4()
+                                        .mb_4()
+                                        .px_4()
+                                        .py_3()
+                                        .rounded_md()
+                                        .bg(rgb(CARD_ALT))
+                                        .border_1()
+                                        .border_color(rgb(BORDER))
+                                        .text_sm()
+                                        .child(toast),
+                                )
+                            }),
+                    ),
+            )
+    }
+
+    fn titlebar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let maximize_label = if window.is_maximized() { "❐" } else { "□" };
+        div()
+            .flex()
+            .items_center()
+            .h(px(36.0))
+            .flex_shrink_0()
+            .bg(rgb(SIDEBAR_BG))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
                     .flex_1()
                     .h_full()
-                    .overflow_hidden()
-                    .child(self.content(cx))
-                    .when_some(self.toast.clone(), |this, toast| {
-                        this.child(
-                            div()
-                                .mx_4()
-                                .mb_4()
-                                .px_4()
-                                .py_3()
-                                .rounded_md()
-                                .bg(rgb(CARD_ALT))
-                                .border_1()
-                                .border_color(rgb(BORDER))
-                                .text_sm()
-                                .child(toast),
-                        )
-                    }),
+                    .pl_3()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, window, _| window.start_window_move()),
+                    )
+                    .child(div().w(px(9.0)).h(px(9.0)).rounded_full().bg(rgb(ACCENT)))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child("HyperConnect"),
+                    ),
+            )
+            .child(
+                window_button("window-minimize", "−")
+                    .on_click(cx.listener(|_, _, window, _| window.minimize_window())),
+            )
+            .child(
+                window_button("window-maximize", maximize_label)
+                    .on_click(cx.listener(|_, _, window, _| window.zoom_window())),
+            )
+            .child(
+                window_button("window-close", "✕")
+                    .bg(rgb(0x3a1f24))
+                    .hover(|style| style.bg(rgb(RED)))
+                    .on_click(cx.listener(|_, _, window, _| window.remove_window())),
             )
     }
 
@@ -1260,6 +1318,20 @@ fn card() -> Div {
         .border_color(rgb(BORDER))
 }
 
+fn window_button(id: &'static str, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w(px(44.0))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_sm()
+        .text_color(rgb(MUTED))
+        .cursor_pointer()
+        .child(label)
+}
+
 fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
     div()
         .id(id)
@@ -1494,6 +1566,7 @@ fn main() {
                     title: Some("HyperConnect".into()),
                     ..Default::default()
                 }),
+                window_decorations: Some(gpui::WindowDecorations::Client),
                 ..Default::default()
             },
             move |_, _| view,
