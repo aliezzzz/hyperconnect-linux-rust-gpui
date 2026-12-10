@@ -12,7 +12,10 @@ use std::{
     collections::HashMap,
     io::{Read, Write},
     net::{IpAddr, SocketAddr},
-    os::unix::net::UnixStream,
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -51,6 +54,38 @@ struct CachedEndpoint {
     model: Option<String>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct RuntimeSettings {
+    #[serde(default)]
+    download_dir: Option<PathBuf>,
+    #[serde(default = "default_true")]
+    clipboard_enabled: bool,
+}
+
+impl Default for RuntimeSettings {
+    fn default() -> Self {
+        Self {
+            download_dir: None,
+            clipboard_enabled: true,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn settings_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("settings.json")
+}
+
+fn load_settings(data_dir: &Path) -> RuntimeSettings {
+    std::fs::read(settings_path(data_dir))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
 fn mitalk_id_path(data_dir: &Path) -> PathBuf {
     data_dir.join("mitalk-id.txt")
 }
@@ -76,24 +111,6 @@ fn local_continuity_id(data_dir: &Path) -> Option<String> {
 
 fn endpoint_cache_path(data_dir: &Path) -> PathBuf {
     data_dir.join("last-endpoints.json")
-}
-
-fn wireless_profile_path(data_dir: &Path) -> PathBuf {
-    data_dir.join("wireless-mirror-profile.txt")
-}
-
-fn load_wireless_profile(data_dir: &Path) -> mi_continuity_linux::scrcpy::WirelessMirrorProfile {
-    std::fs::read_to_string(wireless_profile_path(data_dir))
-        .ok()
-        .and_then(|s| mi_continuity_linux::scrcpy::WirelessMirrorProfile::parse(&s))
-        .unwrap_or_default()
-}
-
-fn save_wireless_profile(
-    data_dir: &Path,
-    profile: mi_continuity_linux::scrcpy::WirelessMirrorProfile,
-) {
-    let _ = private::save(&wireless_profile_path(data_dir), profile.as_str().as_bytes());
 }
 
 fn load_cached_endpoints(data_dir: &Path) -> Vec<CachedEndpoint> {
@@ -161,6 +178,7 @@ struct RuntimeState {
     data_dir: PathBuf,
     download_dir: PathBuf,
     privacy_agreed: bool,
+    clipboard_enabled: bool,
     logged_in: bool,
     user_id: Option<String>,
     c_user_id: Option<String>,
@@ -174,23 +192,22 @@ struct RuntimeState {
     discovered: HashMap<SocketAddr, DiscoveredEndpoint>,
     cached_endpoints: Vec<CachedEndpoint>,
     manual_probe_ips: Vec<IpAddr>,
-    adb_endpoints: mi_continuity_linux::mdns::AdbServiceEndpoints,
-    adb_any_ready: bool,
-    adb_ready_ips: Vec<IpAddr>,
     devices: HashMap<SocketAddr, DeviceEntry>,
     selected_device_id: Option<String>,
     active_transfer: Option<ActiveTransfer>,
-    mirror_children: Vec<(String, std::process::Child)>,
-    wireless_mirror_profile: mi_continuity_linux::scrcpy::WirelessMirrorProfile,
     force_mdns_refresh: bool,
     seq: u64,
 }
 
 impl RuntimeState {
-    fn refresh_mirrors(&mut self) -> Option<String> {
-        self.mirror_children
-            .retain_mut(|(_, child)| matches!(child.try_wait(), Ok(None)));
-        self.mirror_children.first().map(|(did, _)| did.clone())
+    fn persist_settings(&self) {
+        let settings = RuntimeSettings {
+            download_dir: Some(self.download_dir.clone()),
+            clipboard_enabled: self.clipboard_enabled,
+        };
+        if let Ok(bytes) = serde_json::to_vec_pretty(&settings) {
+            let _ = private::save(&settings_path(&self.data_dir), &bytes);
+        }
     }
 
     fn device_list_json(&self) -> Vec<Value> {
@@ -202,7 +219,6 @@ impl RuntimeState {
             .selected_device_id
             .as_ref()
             .is_some_and(|sid| list.iter().any(|d| &d.id == sid));
-        let scrcpy_ready = mi_continuity_linux::scrcpy::resolve_tools().is_some();
         list.into_iter()
             .enumerate()
             .map(|(idx, d)| {
@@ -211,15 +227,11 @@ impl RuntimeState {
                 } else {
                     idx == 0
                 };
-                let mirror_cap = d.online && d.same_account && scrcpy_ready && d.device_type == "phone";
-                let adb_ready = d.online
-                    && (self.adb_any_ready || self.adb_ready_ips.contains(&d.addr.ip()));
                 json!({
                     "id": d.id,
                     "name": d.name,
                     "type": d.device_type,
                     "online": d.online,
-                    "adbReady": adb_ready,
                     "selected": selected,
                     "sameAccount": d.same_account,
                     "history": true,
@@ -230,13 +242,9 @@ impl RuntimeState {
                     "marketName": d.model_name,
                     "capabilities": {
                         "fileTransfer": d.can_share,
-                        "sharedDesktop": mirror_cap,
-                        "screenMirroring": mirror_cap,
-                        "networkCollaboration": false,
-                        "keyboardMouseShare": mirror_cap,
-                        "hotspot": false,
                         "clipboard": d.online && d.same_account,
-                        "recentApps": mirror_cap,
+                        "networkCollaboration": false,
+                        "hotspot": false,
                         "distributedCamera": false,
                         "padExtension": false
                     }
@@ -249,11 +257,7 @@ impl RuntimeState {
 fn default_download_dir() -> PathBuf {
     let base = if let Some(xdg) = std::env::var_os("XDG_DOWNLOAD_DIR") {
         let p = PathBuf::from(xdg);
-        if p.is_absolute() {
-            Some(p)
-        } else {
-            None
-        }
+        if p.is_absolute() { Some(p) } else { None }
     } else {
         None
     };
@@ -265,7 +269,9 @@ fn default_download_dir() -> PathBuf {
         if let Ok(content) = std::fs::read_to_string(&user_dirs) {
             for line in content.lines() {
                 if let Some(val) = line.trim().strip_prefix("XDG_DOWNLOAD_DIR=") {
-                    let cleaned = val.trim_matches('"').replace("$HOME", &home.to_string_lossy());
+                    let cleaned = val
+                        .trim_matches('"')
+                        .replace("$HOME", &home.to_string_lossy());
                     let p = PathBuf::from(cleaned);
                     if p.is_absolute() {
                         return p;
@@ -348,9 +354,9 @@ fn enroll_account_background(state: Arc<Mutex<RuntimeState>>) {
         let cached_ok = account::read_session(&session_path)
             .ok()
             .filter(|s| s.user_id == user_id);
-        let session = if let Some(s) = cached_ok.filter(|_| {
-            dir.join("lv2-cert.pem").exists() && dir.join("device-cert.pem").exists()
-        }) {
+        let session = if let Some(s) = cached_ok
+            .filter(|_| dir.join("lv2-cert.pem").exists() && dir.join("device-cert.pem").exists())
+        {
             s
         } else {
             match account::login_with_passtoken(&user_id, c_user_id.as_deref(), &pass_token) {
@@ -449,7 +455,11 @@ fn emit_transfer_update(
     emit_event(tx, "interconnect.transferProgress", payload);
 }
 
-fn start_supervisor(state: Arc<Mutex<RuntimeState>>, tx: mpsc::Sender<Vec<u8>>, stop: Arc<AtomicBool>) {
+fn start_supervisor(
+    state: Arc<Mutex<RuntimeState>>,
+    tx: mpsc::Sender<Vec<u8>>,
+    stop: Arc<AtomicBool>,
+) {
     std::thread::spawn(move || {
         let mut browser = match MdnsBrowser::new() {
             Ok(b) => Some(b),
@@ -463,8 +473,6 @@ fn start_supervisor(state: Arc<Mutex<RuntimeState>>, tx: mpsc::Sender<Vec<u8>>, 
             stop: Arc<AtomicBool>,
         }
         let mut sessions: HashMap<SocketAddr, SessionHandle> = HashMap::new();
-        let mut last_adb_scan = Instant::now() - Duration::from_secs(30);
-        let mut adb_peer_ips: Vec<IpAddr> = Vec::new();
 
         while !stop.load(Ordering::Relaxed) {
             let (
@@ -475,6 +483,7 @@ fn start_supervisor(state: Arc<Mutex<RuntimeState>>, tx: mpsc::Sender<Vec<u8>>, 
                 data_dir,
                 receive_dir,
                 mitalk_id,
+                clipboard_enabled,
                 cached_snapshot,
                 manual_ips,
             ) = {
@@ -492,6 +501,7 @@ fn start_supervisor(state: Arc<Mutex<RuntimeState>>, tx: mpsc::Sender<Vec<u8>>, 
                     g.data_dir.clone(),
                     g.download_dir.clone(),
                     g.mitalk_id.clone(),
+                    g.clipboard_enabled,
                     g.cached_endpoints.clone(),
                     g.manual_probe_ips.clone(),
                 )
@@ -503,31 +513,12 @@ fn start_supervisor(state: Arc<Mutex<RuntimeState>>, tx: mpsc::Sender<Vec<u8>>, 
                 }
             }
 
-            let mut adb_snapshot_update: Option<(bool, Vec<IpAddr>)> = None;
-            if refresh || last_adb_scan.elapsed() >= Duration::from_secs(4) {
-                let (peer_ips, any_ready, ready_ips) = mi_continuity_linux::scrcpy::known_adb_snapshot();
-                adb_peer_ips = peer_ips;
-                adb_snapshot_update = Some((any_ready, ready_ips));
-                last_adb_scan = Instant::now();
-            }
-
             if let Some(b) = browser.as_mut() {
                 let mut unicast_peers = manual_ips.clone();
-                for ip in &adb_peer_ips {
-                    if !unicast_peers.contains(ip) {
-                        unicast_peers.push(*ip);
-                    }
-                }
                 for ep in &cached_snapshot {
                     let ip = ep.addr.ip();
                     if !unicast_peers.contains(&ip) {
                         unicast_peers.push(ip);
-                    }
-                }
-                let adb_eps = b.adb_endpoints();
-                for sock in adb_eps.connect.iter().chain(adb_eps.pairing.iter()) {
-                    if !unicast_peers.contains(&sock.ip()) {
-                        unicast_peers.push(sock.ip());
                     }
                 }
                 b.set_unicast_peers(unicast_peers.clone());
@@ -535,7 +526,6 @@ fn start_supervisor(state: Arc<Mutex<RuntimeState>>, tx: mpsc::Sender<Vec<u8>>, 
                     b.send_query();
                 }
                 let live_eps = b.poll();
-                let adb_eps = b.adb_endpoints();
                 let mut cache_to_save: Option<Vec<CachedEndpoint>> = None;
                 let effective_eps = if !live_eps.is_empty() {
                     let new_cache: Vec<CachedEndpoint> = live_eps
@@ -558,20 +548,10 @@ fn start_supervisor(state: Arc<Mutex<RuntimeState>>, tx: mpsc::Sender<Vec<u8>>, 
                 let mut changed = false;
                 {
                     let mut g = state.lock().unwrap();
-                    if let Some((any_ready, ready_ips)) = adb_snapshot_update.take() {
-                        if g.adb_any_ready != any_ready || g.adb_ready_ips != ready_ips {
-                            g.adb_any_ready = any_ready;
-                            g.adb_ready_ips = ready_ips;
-                            if !g.devices.is_empty() {
-                                changed = true;
-                            }
-                        }
-                    }
                     if let Some(ref updated_cache) = cache_to_save {
                         g.cached_endpoints = updated_cache.clone();
                         save_cached_endpoints(&g.data_dir, updated_cache);
                     }
-                    g.adb_endpoints = adb_eps;
                     let mut current_addrs = std::collections::HashSet::new();
                     for ep in &effective_eps {
                         current_addrs.insert(ep.addr);
@@ -579,8 +559,9 @@ fn start_supervisor(state: Arc<Mutex<RuntimeState>>, tx: mpsc::Sender<Vec<u8>>, 
                     }
                     g.discovered.retain(|addr, _| current_addrs.contains(addr));
                     let before = g.devices.len();
-                    g.devices
-                        .retain(|addr, _| current_addrs.contains(addr) || share_queue::is_connected(*addr));
+                    g.devices.retain(|addr, _| {
+                        current_addrs.contains(addr) || share_queue::is_connected(*addr)
+                    });
                     if g.devices.len() != before {
                         changed = true;
                     }
@@ -635,6 +616,7 @@ fn start_supervisor(state: Arc<Mutex<RuntimeState>>, tx: mpsc::Sender<Vec<u8>>, 
                         receive_dir: receive_dir.clone(),
                         session: session.clone(),
                         mitalk_id: mitalk_id.clone(),
+                        clipboard_enabled,
                     };
                     let fallback_model = ep.model.clone().unwrap_or_else(|| "Xiaomi Device".into());
                     let fallback_type = device_type_str(u64::from(ep.device_type)).to_owned();
@@ -720,27 +702,6 @@ fn start_supervisor(state: Arc<Mutex<RuntimeState>>, tx: mpsc::Sender<Vec<u8>>, 
                                                     ev,
                                                 );
                                             }
-                                        }
-                                        if dev_type == "phone" {
-                                            let tx_apps = tx_ev.clone();
-                                            let peer_ip = addr.ip();
-                                            std::thread::spawn(move || {
-                                                let tools = mi_continuity_linux::scrcpy::resolve_tools();
-                                                let apps = mi_continuity_linux::scrcpy::recent_apps_json(
-                                                    tools.as_ref(),
-                                                    Some(peer_ip),
-                                                );
-                                                if !apps.is_empty() {
-                                                    emit_event(
-                                                        &tx_apps,
-                                                        "interconnect.recentAppsChanged",
-                                                        json!({
-                                                            "deviceId": peer_id,
-                                                            "apps": apps
-                                                        }),
-                                                    );
-                                                }
-                                            });
                                         }
                                     }
                                     SyncEvent::IncomingStarted {
@@ -953,119 +914,6 @@ fn start_supervisor(state: Arc<Mutex<RuntimeState>>, tx: mpsc::Sender<Vec<u8>>, 
     });
 }
 
-fn register_and_watch_mirror(
-    state: &Arc<Mutex<RuntimeState>>,
-    tx: &mpsc::Sender<Vec<u8>>,
-    dev_id: &str,
-    app_id: Option<&str>,
-    child: std::process::Child,
-) -> String {
-    let pid = child.id();
-    let op_id = {
-        let mut g = state.lock().unwrap();
-        g.refresh_mirrors();
-        g.seq += 1;
-        g.mirror_children.push((dev_id.to_owned(), child));
-        format!("scrcpy-{}", g.seq)
-    };
-    emit_event(
-        tx,
-        "interconnect.sharedDesktopStatus",
-        json!({ "deviceId": dev_id, "status": "opening", "windowId": op_id }),
-    );
-    if let Some(aid) = app_id.filter(|s| !s.is_empty()) {
-        emit_event(
-            tx,
-            "interconnect.subScreenLoadingChanged",
-            json!({ "deviceId": dev_id, "appId": aid, "loading": true }),
-        );
-    }
-
-    let st_w = state.clone();
-    let tx_w = tx.clone();
-    let dev_w = dev_id.to_owned();
-    let aid_w = app_id.filter(|s| !s.is_empty()).map(str::to_owned);
-    let op_w = op_id.clone();
-    std::thread::spawn(move || {
-        // Give scrcpy ~750ms to push scrcpy-server and open its SDL window while the UI
-        // shows its loading transition, then report either "open" or immediate "failed".
-        for _ in 0..5 {
-            std::thread::sleep(Duration::from_millis(150));
-            let alive = st_w
-                .lock()
-                .map(|mut g| {
-                    g.refresh_mirrors();
-                    g.mirror_children.iter().any(|(_, c)| c.id() == pid)
-                })
-                .unwrap_or(false);
-            if !alive {
-                if let Some(aid) = aid_w.as_deref() {
-                    emit_event(
-                        &tx_w,
-                        "interconnect.subScreenLoadingChanged",
-                        json!({ "deviceId": dev_w, "appId": aid, "loading": false }),
-                    );
-                }
-                emit_event(
-                    &tx_w,
-                    "interconnect.sharedDesktopStatus",
-                    json!({
-                        "deviceId": dev_w,
-                        "status": "failed",
-                        "windowId": op_w,
-                        "error": "投屏窗口未能正常打开，请检查手机调试开关或网络状态"
-                    }),
-                );
-                return;
-            }
-        }
-
-        if let Some(aid) = aid_w.as_deref() {
-            emit_event(
-                &tx_w,
-                "interconnect.subScreenLoadingChanged",
-                json!({ "deviceId": dev_w, "appId": aid, "loading": false }),
-            );
-        }
-        emit_event(
-            &tx_w,
-            "interconnect.sharedDesktopStatus",
-            json!({ "deviceId": dev_w, "status": "open", "windowId": op_w }),
-        );
-
-        loop {
-            std::thread::sleep(Duration::from_millis(450));
-            let (this_alive, any_for_dev) = st_w
-                .lock()
-                .map(|mut g| {
-                    g.refresh_mirrors();
-                    (
-                        g.mirror_children.iter().any(|(_, c)| c.id() == pid),
-                        g.mirror_children.iter().any(|(d, _)| d == &dev_w),
-                    )
-                })
-                .unwrap_or((false, false));
-            if !this_alive {
-                if !any_for_dev {
-                    emit_event(
-                        &tx_w,
-                        "interconnect.sharedDesktopStatus",
-                        json!({
-                            "deviceId": dev_w,
-                            "status": "closed",
-                            "windowId": op_w,
-                            "reason": "user"
-                        }),
-                    );
-                }
-                break;
-            }
-        }
-    });
-
-    op_id
-}
-
 fn handle_rpc(
     method: &str,
     params: &Value,
@@ -1090,17 +938,7 @@ fn handle_rpc(
                 "interconnect.listDevices",
                 "interconnect.switchDevice",
                 "interconnect.removeDevice",
-                "interconnect.getRecentApps",
-                "interconnect.checkAppIsValid",
-                "interconnect.openRecentApp",
-                "interconnect.disconnectRecentApp",
-                "interconnect.openSharedDesktop",
-                "interconnect.activateSharedDesktop",
-                "interconnect.disconnectSharedDesktop",
-                "interconnect.getSharedDesktopStatus",
-                "interconnect.getSharedDesktopFocus",
-                "interconnect.sendNavigationCommand",
-                "interconnect.openNativePanel",
+                "interconnect.probeDeviceIp",
                 "interconnect.refreshFileTransferDiscovery",
                 "interconnect.openFileTransfer",
                 "interconnect.sendFileTransfer",
@@ -1122,11 +960,15 @@ fn handle_rpc(
                 "userId": g.user_id,
                 "displayName": g.nick_name.clone().or_else(|| g.user_id.clone()),
                 "tokenAvailable": g.certs_ready,
+                "certsError": g.certs_error,
                 "source": "native-host"
             }))
         }
         "interconnect.syncAccount" => {
-            let logged_in = params.get("loggedIn").and_then(Value::as_bool).unwrap_or(false);
+            let logged_in = params
+                .get("loggedIn")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             if !logged_in {
                 let mut g = state.lock().unwrap();
                 g.logged_in = false;
@@ -1253,358 +1095,20 @@ fn handle_rpc(
             emit_devices(state, tx);
             Ok(json!({ "accepted": true }))
         }
-        "interconnect.getRecentApps" => {
-            let device_id = params.get("deviceId").and_then(Value::as_str);
-            let peer_ip = {
-                let g = state.lock().unwrap();
-                device_id
-                    .and_then(|did| g.devices.values().find(|d| d.id == did))
-                    .or_else(|| g.devices.values().next())
-                    .map(|d| d.addr.ip())
-            };
-            let tools = mi_continuity_linux::scrcpy::resolve_tools();
-            let apps =
-                mi_continuity_linux::scrcpy::recent_apps_json(tools.as_ref(), peer_ip);
-            Ok(json!({ "apps": apps }))
-        }
-        "interconnect.checkAppIsValid" => {
-            let app_id = params.get("appId").and_then(Value::as_str).unwrap_or("");
-            let valid = mi_continuity_linux::scrcpy::find_app_package(app_id).is_some();
-            Ok(json!({ "valid": valid }))
-        }
-        "interconnect.openSharedDesktop" | "interconnect.openRecentApp" => {
-            let device_id = params
-                .get("deviceId")
+        "interconnect.probeDeviceIp" => {
+            let ip = params
+                .get("ip")
                 .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let app_id = params.get("appId").and_then(Value::as_str);
-            let start_pkg = if method == "interconnect.openRecentApp" {
-                let pkg = app_id.and_then(mi_continuity_linux::scrcpy::find_app_package);
-                if pkg.is_none() {
-                    return Err((-32602, "未知的应用标识".to_owned()));
-                }
-                pkg
-            } else {
-                None
-            };
-            let tools = mi_continuity_linux::scrcpy::resolve_tools().ok_or_else(|| {
-                (
-                    -32000,
-                    "未找到 scrcpy 组件，请重新安装软件包或安装系统 scrcpy 与 adb".to_owned(),
-                )
-            })?;
-            let (dev_id, dev_name, peer_ip, mdns_eps, wireless_profile) = {
-                let g = state.lock().unwrap();
-                let found = g
-                    .devices
-                    .values()
-                    .find(|d| d.id == device_id)
-                    .or_else(|| g.devices.values().next());
-                match found {
-                    Some(d) => (
-                        d.id.clone(),
-                        d.name.clone(),
-                        Some(d.addr.ip()),
-                        g.adb_endpoints.clone(),
-                        g.wireless_mirror_profile,
-                    ),
-                    None => (
-                        device_id.clone(),
-                        "小米手机".to_owned(),
-                        None,
-                        g.adb_endpoints.clone(),
-                        g.wireless_mirror_profile,
-                    ),
-                }
-            };
-            match mi_continuity_linux::scrcpy::try_launch_mirror(
-                &tools,
-                &dev_name,
-                peer_ip,
-                &mdns_eps,
-                start_pkg,
-                wireless_profile,
-            ) {
-                Ok(mi_continuity_linux::scrcpy::LaunchOutcome::Launched(child)) => {
-                    let op_id = register_and_watch_mirror(state, tx, &dev_id, app_id, child);
-                    Ok(json!({ "accepted": true, "operationId": op_id }))
-                }
-                Ok(mi_continuity_linux::scrcpy::LaunchOutcome::Unauthorized(msg)) => {
-                    Err((-32000, msg))
-                }
-                Ok(mi_continuity_linux::scrcpy::LaunchOutcome::NeedsPairing(pairing_addrs)) => {
-                    if let Some(aid) = app_id.filter(|s| !s.is_empty()) {
-                        emit_event(
-                            tx,
-                            "interconnect.subScreenLoadingChanged",
-                            json!({ "deviceId": dev_id, "appId": aid, "loading": false }),
-                        );
-                    }
-                    emit_event(
-                        tx,
-                        "interconnect.sharedDesktopStatus",
-                        json!({ "deviceId": dev_id, "status": "closed" }),
-                    );
-                    let hints =
-                        mi_continuity_linux::scrcpy::probe_wireless_adb_hints(peer_ip, &mdns_eps);
-                    let mut p_addrs: Vec<String> =
-                        pairing_addrs.iter().map(|a| a.to_string()).collect();
-                    for a in hints.pairing_addrs {
-                        if !p_addrs.contains(&a) {
-                            p_addrs.push(a);
-                        }
-                    }
-                    emit_event(
-                        tx,
-                        "interconnect.linuxAddDeviceModal",
-                        json!({
-                            "reason": "pairingRequired",
-                            "deviceId": dev_id,
-                            "deviceName": dev_name,
-                            "peerIp": peer_ip.map(|ip| ip.to_string()),
-                            "pairingAddrs": p_addrs,
-                            "candidateIps": hints.candidate_ips,
-                            "startPackage": start_pkg,
-                            "appId": app_id
-                        }),
-                    );
-                    Ok(json!({ "accepted": false, "needsPairing": true }))
-                }
-                Err(reason) => Err((-32000, reason)),
-            }
-        }
-        "interconnect.activateSharedDesktop" => {
-            let active = state.lock().unwrap().refresh_mirrors();
-            Ok(json!({ "accepted": active.is_some() }))
-        }
-        "interconnect.disconnectSharedDesktop" | "interconnect.disconnectRecentApp" => {
-            let prev = {
+                .and_then(|raw| raw.trim().parse::<IpAddr>().ok())
+                .ok_or((-32602, "Invalid IPv4 address".to_owned()))?;
+            {
                 let mut g = state.lock().unwrap();
-                let first = g.refresh_mirrors();
-                for (_, mut child) in g.mirror_children.drain(..) {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                if !g.manual_probe_ips.contains(&ip) {
+                    g.manual_probe_ips.push(ip);
                 }
-                first
-            };
-            if let Some(did) = prev {
-                emit_event(
-                    tx,
-                    "interconnect.sharedDesktopStatus",
-                    json!({ "deviceId": did, "status": "closed", "reason": "user" }),
-                );
+                g.force_mdns_refresh = true;
             }
             Ok(json!({ "accepted": true }))
-        }
-        "interconnect.getSharedDesktopStatus" => {
-            let active = state.lock().unwrap().refresh_mirrors();
-            Ok(json!({
-                "status": if active.is_some() { "active" } else { "closed" },
-                "deviceId": active
-            }))
-        }
-        "interconnect.getSharedDesktopFocus" => {
-            let active = state.lock().unwrap().refresh_mirrors();
-            Ok(json!({ "focused": active.is_some(), "deviceId": active }))
-        }
-        "interconnect.sendNavigationCommand" => {
-            let command = params.get("command").and_then(Value::as_str).unwrap_or("");
-            let down = params.get("down").and_then(Value::as_bool);
-            let tools = mi_continuity_linux::scrcpy::resolve_tools().ok_or_else(|| {
-                (-32000, "未找到 adb / scrcpy 组件，请先安装 scrcpy 与 adb".to_owned())
-            })?;
-            let (peer_ip, mdns_eps) = {
-                let g = state.lock().unwrap();
-                (
-                    g.devices.values().next().map(|d| d.addr.ip()),
-                    g.adb_endpoints.clone(),
-                )
-            };
-            mi_continuity_linux::scrcpy::send_navigation_command(
-                &tools, peer_ip, &mdns_eps, command, down,
-            )
-            .map(|()| json!({ "accepted": true }))
-            .map_err(|e| (-32000, e))
-        }
-        "interconnect.openNativePanel" => {
-            let panel = params.get("panel").and_then(Value::as_str).unwrap_or("");
-            match panel {
-                "" | "addDevice" => {
-                    let (peer_ip, mdns_eps) = {
-                        let mut g = state.lock().unwrap();
-                        g.force_mdns_refresh = true;
-                        (
-                            g.devices.values().next().map(|d| d.addr.ip()),
-                            g.adb_endpoints.clone(),
-                        )
-                    };
-                    let hints =
-                        mi_continuity_linux::scrcpy::probe_wireless_adb_hints(peer_ip, &mdns_eps);
-                    emit_event(
-                        tx,
-                        "interconnect.linuxAddDeviceModal",
-                        json!({
-                            "reason": "addDevice",
-                            "candidateIps": hints.candidate_ips,
-                            "pairingAddrs": hints.pairing_addrs,
-                            "adbReady": hints.adb_ready
-                        }),
-                    );
-                    Ok(json!({ "accepted": true }))
-                }
-                "getAddDeviceHints" => {
-                    let (peer_ip, mdns_eps) = {
-                        let mut g = state.lock().unwrap();
-                        g.force_mdns_refresh = true;
-                        (
-                            g.devices.values().next().map(|d| d.addr.ip()),
-                            g.adb_endpoints.clone(),
-                        )
-                    };
-                    let hints =
-                        mi_continuity_linux::scrcpy::probe_wireless_adb_hints(peer_ip, &mdns_eps);
-                    Ok(json!({
-                        "accepted": true,
-                        "candidateIps": hints.candidate_ips,
-                        "pairingAddrs": hints.pairing_addrs,
-                        "adbReady": hints.adb_ready
-                    }))
-                }
-                "addDeviceSubmit" => {
-                    let target = params.get("target").and_then(Value::as_str).unwrap_or("");
-                    let pair_code = params.get("pairCode").and_then(Value::as_str).unwrap_or("");
-                    let launch_after = params
-                        .get("launchAfter")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let device_id = params
-                        .get("deviceId")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let device_name = params
-                        .get("deviceName")
-                        .and_then(Value::as_str)
-                        .unwrap_or("小米手机")
-                        .to_owned();
-                    let start_pkg_str = params
-                        .get("startPackage")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    let app_id_str = params
-                        .get("appId")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    let (mdns_eps, wireless_profile) = {
-                        let g = state.lock().unwrap();
-                        (g.adb_endpoints.clone(), g.wireless_mirror_profile)
-                    };
-                    match mi_continuity_linux::scrcpy::execute_add_device_probe(
-                        target, pair_code, &mdns_eps,
-                    ) {
-                        Ok((ip_opt, adb_ready, msg)) => {
-                            let (_, any_ready, ready_ips) =
-                                mi_continuity_linux::scrcpy::known_adb_snapshot();
-                            {
-                                let mut g = state.lock().unwrap();
-                                if let Some(ip) = ip_opt {
-                                    if !g.manual_probe_ips.contains(&ip) {
-                                        g.manual_probe_ips.push(ip);
-                                    }
-                                }
-                                g.adb_any_ready = any_ready;
-                                g.adb_ready_ips = ready_ips;
-                                g.force_mdns_refresh = true;
-                            }
-                            emit_devices(state, tx);
-                            let deadline = Instant::now() + Duration::from_millis(1200);
-                            let mut dev_count =
-                                state.lock().map(|g| g.devices.len()).unwrap_or(0);
-                            while dev_count == 0 && Instant::now() < deadline {
-                                std::thread::sleep(Duration::from_millis(150));
-                                dev_count = state.lock().map(|g| g.devices.len()).unwrap_or(0);
-                            }
-
-                            let mut launched = false;
-                            let mut final_msg = msg;
-                            if launch_after {
-                                if let Some(tools) = mi_continuity_linux::scrcpy::resolve_tools() {
-                                    let pkg_ref = start_pkg_str
-                                        .as_deref()
-                                        .and_then(mi_continuity_linux::scrcpy::find_app_package);
-                                    match mi_continuity_linux::scrcpy::try_launch_mirror(
-                                        &tools,
-                                        &device_name,
-                                        ip_opt,
-                                        &mdns_eps,
-                                        pkg_ref,
-                                        wireless_profile,
-                                    ) {
-                                        Ok(mi_continuity_linux::scrcpy::LaunchOutcome::Launched(
-                                            child,
-                                        )) => {
-                                            let _ = register_and_watch_mirror(
-                                                state,
-                                                tx,
-                                                &device_id,
-                                                app_id_str.as_deref(),
-                                                child,
-                                            );
-                                            launched = true;
-                                            final_msg = "配对成功，正在打开投屏…".into();
-                                        }
-                                        Ok(
-                                            mi_continuity_linux::scrcpy::LaunchOutcome::Unauthorized(
-                                                u_msg,
-                                            ),
-                                        ) => {
-                                            return Ok(json!({
-                                                "accepted": false,
-                                                "ok": false,
-                                                "message": u_msg
-                                            }));
-                                        }
-                                        Ok(
-                                            mi_continuity_linux::scrcpy::LaunchOutcome::NeedsPairing(_),
-                                        ) => {
-                                            return Ok(json!({
-                                                "accepted": false,
-                                                "ok": false,
-                                                "message": "仍未连接到无线调试端口，请确认手机「无线调试」开关已开启后重试"
-                                            }));
-                                        }
-                                        Err(e) => {
-                                            return Ok(json!({
-                                                "accepted": false,
-                                                "ok": false,
-                                                "message": e
-                                            }));
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(json!({
-                                "accepted": true,
-                                "ok": true,
-                                "adbReady": adb_ready || launched,
-                                "launched": launched,
-                                "devicesCount": dev_count,
-                                "message": final_msg
-                            }))
-                        }
-                        Err(err_msg) => Ok(json!({
-                            "accepted": false,
-                            "ok": false,
-                            "message": err_msg
-                        })),
-                    }
-                }
-                _ => Ok(json!({
-                    "accepted": false,
-                    "reason": format!("Linux 版不支持打开原生面板：{panel}")
-                })),
-            }
         }
         "interconnect.refreshFileTransferDiscovery" => {
             {
@@ -1614,11 +1118,11 @@ fn handle_rpc(
             Ok(json!({ "accepted": true }))
         }
         "interconnect.getFeatureSettings" => {
-            let (dir, profile) = {
+            let (dir, clipboard_enabled) = {
                 let g = state.lock().unwrap();
                 (
                     g.download_dir.to_string_lossy().into_owned(),
-                    g.wireless_mirror_profile.as_str(),
+                    g.clipboard_enabled,
                 )
             };
             Ok(json!({
@@ -1626,10 +1130,8 @@ fn handle_rpc(
                     "fileTransferEnabled": true,
                     "fileTransferSaveDirectory": dir,
                     "downloadPath": dir,
-                    "sharedDesktopEnabled": true,
-                    "screenMirroringAudioEnabled": true,
-                    "wirelessMirrorProfile": profile,
-                    "crossDeviceClipboardEnabled": true,
+                    "clipboardEnabled": clipboard_enabled,
+                    "crossDeviceClipboardEnabled": clipboard_enabled,
                     "networkCollaborationEnabled": false,
                     "keyboardMouseShareEnabled": false
                 }
@@ -1642,36 +1144,33 @@ fn handle_rpc(
                     let p = PathBuf::from(val.trim());
                     if p.is_absolute() {
                         let _ = std::fs::create_dir_all(&p);
-                        state.lock().unwrap().download_dir = p;
+                        let mut g = state.lock().unwrap();
+                        g.download_dir = p;
+                        g.republish_sessions = true;
+                        g.persist_settings();
                         return Ok(json!({ "accepted": true }));
                     }
                     return Ok(json!({ "accepted": false, "reason": "Invalid directory path" }));
                 }
+                return Ok(json!({
+                    "accepted": false,
+                    "reason": "Missing directory value"
+                }));
             }
-            if key == "wirelessMirrorProfile" {
-                if let Some(val) = params.get("value").and_then(Value::as_str) {
-                    if let Some(profile) =
-                        mi_continuity_linux::scrcpy::WirelessMirrorProfile::parse(val)
-                    {
-                        let data_dir = {
-                            let mut g = state.lock().unwrap();
-                            g.wireless_mirror_profile = profile;
-                            g.data_dir.clone()
-                        };
-                        save_wireless_profile(&data_dir, profile);
-                        return Ok(json!({
-                            "accepted": true,
-                            "wirelessMirrorProfile": profile.as_str()
-                        }));
-                    }
+            if key == "clipboardEnabled" || key == "crossDeviceClipboardEnabled" {
+                if let Some(enabled) = params.get("value").and_then(Value::as_bool) {
+                    let mut g = state.lock().unwrap();
+                    g.clipboard_enabled = enabled;
+                    g.republish_sessions = true;
+                    g.persist_settings();
                     return Ok(json!({
-                        "accepted": false,
-                        "reason": "Invalid wirelessMirrorProfile"
+                        "accepted": true,
+                        "clipboardEnabled": enabled
                     }));
                 }
                 return Ok(json!({
                     "accepted": false,
-                    "reason": "Missing wirelessMirrorProfile value"
+                    "reason": "Missing clipboardEnabled boolean value"
                 }));
             }
             Ok(json!({ "accepted": true }))
@@ -1719,7 +1218,8 @@ fn handle_rpc(
                     "running": t.running,
                     "status": t.status,
                     "progress": t.progress,
-                    "operationId": t.operation_id
+                    "operationId": t.operation_id,
+                    "deviceId": t.device_id
                 }))
             } else {
                 Ok(json!({
@@ -1752,7 +1252,10 @@ fn handle_rpc(
                     .values()
                     .find(|d| d.id == device_id && d.online && d.can_share)
                     .map(|d| d.addr)
-                    .ok_or((-32000, "Target device is not online or connected".to_owned()))?;
+                    .ok_or((
+                        -32000,
+                        "Target device is not online or connected".to_owned(),
+                    ))?;
                 g.seq += 1;
                 let ts = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -1821,7 +1324,10 @@ fn handle_rpc(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && s.len() <= 128)
-                .ok_or((-32602, "continuity.setMitalkId requires string field 'mitalkId'".to_owned()))?;
+                .ok_or((
+                    -32602,
+                    "continuity.setMitalkId requires string field 'mitalkId'".to_owned(),
+                ))?;
             {
                 let mut g = state.lock().unwrap();
                 let changed = g.mitalk_id.as_deref() != Some(id);
@@ -1889,67 +1395,58 @@ fn parse_socket_arg() -> String {
             return val.to_owned();
         }
     }
-    if let Ok(val) = std::env::var("MICLAW_INTERCONNECT_SOCK") {
-        if !val.is_empty() {
-            return val;
+    for var in ["HYPERCONNECT_SOCKET", "MICLAW_INTERCONNECT_SOCK"] {
+        if let Ok(val) = std::env::var(var) {
+            if !val.is_empty() {
+                return val;
+            }
         }
     }
     let uid = unsafe { libc::getuid() };
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
         if !xdg.is_empty() {
-            return format!("{xdg}/miclaw-interconnect-generic.sock");
+            return format!("{xdg}/hyperconnect-continuity.sock");
         }
     }
-    format!("/tmp/miclaw-interconnect-generic-{uid}.sock")
+    format!("/tmp/hyperconnect-continuity-{uid}.sock")
 }
 
-fn main() {
-    let sock_path = parse_socket_arg();
-    let ddir = data_dir();
-    let _ = std::fs::create_dir_all(&ddir);
-    let dl_dir = default_download_dir();
-    let _ = std::fs::create_dir_all(&dl_dir);
-    mi_continuity_linux::scrcpy::warm_adb_server();
-
-    eprintln!("[Continuity] Starting mi-continuity-linux, socket={sock_path}");
-
-    let mut stream = None;
-    for _ in 0..40 {
-        match UnixStream::connect(&sock_path) {
-            Ok(s) => {
-                stream = Some(s);
-                break;
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(250)),
+fn bind_listener(path: &str) -> anyhow::Result<UnixListener> {
+    if Path::new(path).exists() {
+        if UnixStream::connect(path).is_ok() {
+            anyhow::bail!("another continuity daemon is already listening on {path}");
         }
+        let _ = std::fs::remove_file(path);
     }
-    let stream = match stream {
-        Some(s) => s,
-        None => {
-            eprintln!("[Continuity] Failed to connect to Electron socket {sock_path}");
-            std::process::exit(1);
-        }
+    let listener = UnixListener::bind(path)?;
+    let permissions = std::fs::Permissions::from_mode(0o600);
+    let _ = std::fs::set_permissions(path, permissions);
+    Ok(listener)
+}
+
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let mut cred = std::mem::MaybeUninit::<libc::ucred>::uninit();
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            cred.as_mut_ptr().cast(),
+            &mut len,
+        )
     };
+    if rc == 0 {
+        Some(unsafe { cred.assume_init() }.uid)
+    } else {
+        None
+    }
+}
 
-    let mut writer = stream.try_clone().expect("clone unix stream");
-    let mut reader = stream;
-
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_w = stop.clone();
-
-    std::thread::spawn(move || {
-        while let Ok(frame) = rx.recv() {
-            if writer.write_all(&frame).is_err() || writer.flush().is_err() {
-                stop_w.store(true, Ordering::Relaxed);
-                break;
-            }
-        }
-    });
-
-    // Send mandatory system.handshake + interconnect.hello notification
+fn send_socket_hello(tx: &mpsc::Sender<Vec<u8>>) {
     send_frame(
-        &tx,
+        tx,
         &json!({
             "jsonrpc": "2.0",
             "id": "handshake-1",
@@ -1962,7 +1459,7 @@ fn main() {
         }),
     );
     send_frame(
-        &tx,
+        tx,
         &json!({
             "jsonrpc": "2.0",
             "method": "interconnect.hello",
@@ -1972,14 +1469,55 @@ fn main() {
             }
         }),
     );
+}
+
+fn main() {
+    let sock_path = parse_socket_arg();
+    let ddir = data_dir();
+    let _ = std::fs::create_dir_all(&ddir);
+    let settings = load_settings(&ddir);
+    let dl_dir = settings
+        .download_dir
+        .clone()
+        .unwrap_or_else(default_download_dir);
+    let _ = std::fs::create_dir_all(&dl_dir);
+
+    eprintln!("[Continuity] Starting mi-continuity-linux, socket={sock_path}");
+
+    let listener = match bind_listener(&sock_path) {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("[Continuity] Failed to bind {sock_path}: {err:#}");
+            std::process::exit(1);
+        }
+    };
+
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let current_stream: Arc<Mutex<Option<UnixStream>>> = Arc::new(Mutex::new(None));
+
+    // A single writer drains the event channel and writes to whichever UI is
+    // currently connected. When no UI is connected frames are discarded, while
+    // the daemon keeps discovery, transfers and clipboard sync alive.
+    let current_writer = current_stream.clone();
+    std::thread::spawn(move || {
+        while let Ok(frame) = rx.recv() {
+            let mut guard = current_writer.lock().unwrap();
+            if let Some(stream) = guard.as_mut() {
+                if stream.write_all(&frame).is_err() || stream.flush().is_err() {
+                    *guard = None;
+                }
+            }
+        }
+    });
 
     let cached_endpoints = load_cached_endpoints(&ddir);
     let mitalk_id = load_mitalk_id(&ddir);
-    let wireless_mirror_profile = load_wireless_profile(&ddir);
     let state = Arc::new(Mutex::new(RuntimeState {
         data_dir: ddir,
         download_dir: dl_dir,
         privacy_agreed: true,
+        clipboard_enabled: settings.clipboard_enabled,
         logged_in: false,
         user_id: None,
         c_user_id: None,
@@ -1993,67 +1531,130 @@ fn main() {
         discovered: HashMap::new(),
         cached_endpoints,
         manual_probe_ips: Vec::new(),
-        adb_endpoints: Default::default(),
-        adb_any_ready: false,
-        adb_ready_ips: Vec::new(),
         devices: HashMap::new(),
         selected_device_id: None,
         active_transfer: None,
-        mirror_children: Vec::new(),
-        wireless_mirror_profile,
         force_mdns_refresh: false,
         seq: 0,
     }));
 
     start_supervisor(state.clone(), tx.clone(), stop.clone());
 
-    let mut len_buf = [0u8; 4];
-    while !stop.load(Ordering::Relaxed) {
-        if reader.read_exact(&mut len_buf).is_err() {
+    let uid = unsafe { libc::getuid() };
+    eprintln!("[Continuity] Listening for GPUI clients on {sock_path}");
+
+    for incoming in listener.incoming() {
+        if stop.load(Ordering::Relaxed) {
             break;
         }
-        let len = u32::from_be_bytes(len_buf) as usize;
-        if len == 0 || len > 16 * 1024 * 1024 {
-            eprintln!("[Continuity] Invalid JSON-RPC frame size {len}");
-            break;
-        }
-        let mut body = vec![0u8; len];
-        if reader.read_exact(&mut body).is_err() {
-            break;
-        }
-        let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
-            continue;
+        let stream = match incoming {
+            Ok(stream) => stream,
+            Err(err) => {
+                eprintln!("[Continuity] Accept failed: {err}");
+                continue;
+            }
         };
-        if let (Some(id), Some(method)) = (msg.get("id").cloned(), msg.get("method").and_then(Value::as_str)) {
-            let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
-            match handle_rpc(method, &params, &state, &tx) {
-                Ok(result) => send_frame(
-                    &tx,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "result": result
-                    }),
-                ),
-                Err((code, message)) => send_frame(
-                    &tx,
-                    &json!({
-                        "jsonrpc": "2.0",
-                        "id": id,
-                        "error": { "code": code, "message": message }
-                    }),
-                ),
+        match peer_uid(&stream) {
+            Some(peer) if peer == uid => {}
+            other => {
+                eprintln!("[Continuity] Rejected client uid {other:?} (expected {uid})");
+                continue;
             }
         }
+        let mut reader = match stream.try_clone() {
+            Ok(reader) => reader,
+            Err(err) => {
+                eprintln!("[Continuity] Failed to clone client stream: {err}");
+                continue;
+            }
+        };
+
+        *current_stream.lock().unwrap() = Some(stream);
+        eprintln!("[Continuity] UI connected");
+        send_socket_hello(&tx);
+        emit_devices(&state, &tx);
+
+        let mut len_buf = [0u8; 4];
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if reader.read_exact(&mut len_buf).is_err() {
+                break;
+            }
+            let len = u32::from_be_bytes(len_buf) as usize;
+            if len == 0 || len > 16 * 1024 * 1024 {
+                eprintln!("[Continuity] Invalid JSON-RPC frame size {len}");
+                break;
+            }
+            let mut body = vec![0u8; len];
+            if reader.read_exact(&mut body).is_err() {
+                break;
+            }
+            let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+                continue;
+            };
+            if let (Some(id), Some(method)) = (
+                msg.get("id").cloned(),
+                msg.get("method").and_then(Value::as_str),
+            ) {
+                let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+                match handle_rpc(method, &params, &state, &tx) {
+                    Ok(result) => send_frame(
+                        &tx,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": result
+                        }),
+                    ),
+                    Err((code, message)) => send_frame(
+                        &tx,
+                        &json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "error": { "code": code, "message": message }
+                        }),
+                    ),
+                }
+            }
+        }
+
+        *current_stream.lock().unwrap() = None;
+        eprintln!("[Continuity] UI disconnected; waiting for the next client");
     }
 
     stop.store(true, Ordering::Relaxed);
-    eprintln!("[Continuity] Disconnected from Electron socket, exiting.");
+    let _ = std::fs::remove_file(&sock_path);
+    eprintln!("[Continuity] Shutting down.");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_roundtrip_preserves_download_and_clipboard() {
+        let dir = std::env::temp_dir().join(format!("hc-settings-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = RuntimeSettings {
+            download_dir: Some(PathBuf::from("/tmp/hc-received")),
+            clipboard_enabled: false,
+        };
+        private::save(
+            &settings_path(&dir),
+            &serde_json::to_vec(&settings).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_settings(&dir);
+        assert_eq!(
+            loaded.download_dir.as_deref(),
+            Some(Path::new("/tmp/hc-received"))
+        );
+        assert!(!loaded.clipboard_enabled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn default_download_dir_appends_hyperconnect() {
@@ -2096,6 +1697,7 @@ mod tests {
             data_dir: PathBuf::from("/tmp/hc-test-data"),
             download_dir: PathBuf::from("/tmp/hc-test-dl"),
             privacy_agreed: true,
+            clipboard_enabled: true,
             logged_in: true,
             user_id: Some("123".into()),
             c_user_id: None,
@@ -2109,14 +1711,9 @@ mod tests {
             discovered: HashMap::new(),
             cached_endpoints: Vec::new(),
             manual_probe_ips: Vec::new(),
-            adb_endpoints: Default::default(),
-            adb_any_ready: false,
-            adb_ready_ips: vec!["192.168.1.3".parse().unwrap()],
             devices,
             selected_device_id: Some("dev-b".into()),
             active_transfer: None,
-            mirror_children: Vec::new(),
-            wireless_mirror_profile: Default::default(),
             force_mdns_refresh: false,
             seq: 0,
         };
@@ -2124,12 +1721,10 @@ mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(list[0]["id"], "dev-a");
         assert_eq!(list[0]["selected"], false);
-        assert_eq!(list[0]["adbReady"], false);
         assert_eq!(list[0]["interconnectEligible"], true);
         assert_eq!(list[0]["capabilities"]["clipboard"], true);
         assert_eq!(list[1]["id"], "dev-b");
         assert_eq!(list[1]["selected"], true);
-        assert_eq!(list[1]["adbReady"], true);
     }
 
     #[test]
@@ -2143,28 +1738,14 @@ mod tests {
         let peer_ips = vec!["192.168.1.8".parse::<IpAddr>().unwrap()];
         let eps = fallback_endpoints_from_cache(&cached, &peer_ips);
         assert_eq!(eps.len(), 2);
-        assert_eq!(eps[0].addr, "192.168.1.8:45537".parse::<SocketAddr>().unwrap());
-        assert_eq!(eps[1].addr, "192.168.1.2:45537".parse::<SocketAddr>().unwrap());
+        assert_eq!(
+            eps[0].addr,
+            "192.168.1.8:45537".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            eps[1].addr,
+            "192.168.1.2:45537".parse::<SocketAddr>().unwrap()
+        );
         assert_eq!(eps[0].model.as_deref(), Some("Noah的REDMI K90 Ultra"));
-    }
-
-    #[test]
-    fn saves_and_loads_wireless_mirror_profile() {
-        let dir = std::env::temp_dir().join(format!("hc-wp-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(
-            load_wireless_profile(&dir),
-            mi_continuity_linux::scrcpy::WirelessMirrorProfile::Quality
-        );
-        save_wireless_profile(
-            &dir,
-            mi_continuity_linux::scrcpy::WirelessMirrorProfile::Smooth,
-        );
-        assert_eq!(
-            load_wireless_profile(&dir),
-            mi_continuity_linux::scrcpy::WirelessMirrorProfile::Smooth
-        );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

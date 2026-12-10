@@ -2,35 +2,28 @@
 set -euo pipefail
 
 DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-ARCH="$(uname -m)"
-if [[ ( "$ARCH" == "aarch64" || "$ARCH" == "arm64" ) && -x "$DIR/HyperConnect_AI-arm64/hyperConnect" ]]; then
-  APP_DIR="$DIR/HyperConnect_AI-arm64"
-else
-  APP_DIR="$DIR/HyperConnect_AI"
-fi
-ICON_SRC="$APP_DIR/resources/icons/png/256x256.png"
 DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps"
+ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
+PNG_ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps"
+mkdir -p "$DESKTOP_DIR" "$ICON_DIR" "$PNG_ICON_DIR"
+install -m644 "$DIR/assets/hyperconnect-gpui.svg" "$ICON_DIR/hyperconnect-gpui.svg"
+install -m644 "$DIR/assets/hyperconnect-gpui.png" "$PNG_ICON_DIR/hyperconnect-gpui.png"
 
-mkdir -p "$DESKTOP_DIR" "$ICON_DIR"
-cp -f "$ICON_SRC" "$ICON_DIR/hyperconnect-ai.png"
-
-cat > "$DESKTOP_DIR/hyperconnect-ai.desktop" <<EOF
+cat > "$DESKTOP_DIR/hyperconnect-gpui.desktop" <<EOF
 [Desktop Entry]
 Type=Application
-Name=小米互联服务 (HyperConnect AI)
-GenericName=HyperConnect AI
-Comment=Xiaomi HyperConnect & Super XiaoAi AI Assistant (Linux Port)
-Exec="$DIR/launch.sh" %U
-Icon=hyperconnect-ai
+Name=HyperConnect (GPUI)
+GenericName=Xiaomi HyperConnect client
+Comment=File transfer and clipboard continuity with HyperOS devices
+Exec="$DIR/launch.sh"
+Icon=hyperconnect-gpui
 Terminal=false
 Categories=Utility;Network;
-StartupWMClass=小米互联服务
+StartupWMClass=hyperconnect-gpui
 EOF
+chmod 0755 "$DESKTOP_DIR/hyperconnect-gpui.desktop"
 
-chmod +x "$DESKTOP_DIR/hyperconnect-ai.desktop"
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$DESKTOP_DIR" || true
 fi
-
-echo "Installed desktop entry: $DESKTOP_DIR/hyperconnect-ai.desktop"
+echo "Installed desktop entry: $DESKTOP_DIR/hyperconnect-gpui.desktop"

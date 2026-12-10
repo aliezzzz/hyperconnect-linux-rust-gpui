@@ -1,6 +1,7 @@
 HyperConnect_AI/
 HyperConnect_AI-arm64/
 continuity-runtime-linux/target/
+target/
 .build-cache/
 *.deb
 *.rpm

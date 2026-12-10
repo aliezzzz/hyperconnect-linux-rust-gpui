@@ -51,7 +51,12 @@ impl X11FileReader {
             &CreateWindowAux::new(),
         )
         .ok()?;
-        let clipboard_atom = conn.intern_atom(false, b"CLIPBOARD").ok()?.reply().ok()?.atom;
+        let clipboard_atom = conn
+            .intern_atom(false, b"CLIPBOARD")
+            .ok()?
+            .reply()
+            .ok()?
+            .atom;
         let targets_atom = conn.intern_atom(false, b"TARGETS").ok()?.reply().ok()?.atom;
         let uri_list_atom = conn
             .intern_atom(false, b"text/uri-list")
@@ -98,9 +103,7 @@ impl X11FileReader {
         if owner == x11rb::NONE || owner == self.window {
             return None;
         }
-        let _ = self
-            .conn
-            .delete_property(self.window, self.prop_atom);
+        let _ = self.conn.delete_property(self.window, self.prop_atom);
         self.conn
             .convert_selection(
                 self.window,
@@ -121,7 +124,14 @@ impl X11FileReader {
                     }
                     let reply = self
                         .conn
-                        .get_property(true, self.window, self.prop_atom, x11rb::protocol::xproto::AtomEnum::ANY, 0, 262_144)
+                        .get_property(
+                            true,
+                            self.window,
+                            self.prop_atom,
+                            x11rb::protocol::xproto::AtomEnum::ANY,
+                            0,
+                            262_144,
+                        )
                         .ok()?
                         .reply()
                         .ok()?;
@@ -156,11 +166,7 @@ impl X11FileReader {
         }?;
         let text = std::str::from_utf8(&raw.1).ok()?;
         let paths = parse_file_uri_list(text);
-        if paths.is_empty() {
-            None
-        } else {
-            Some(paths)
-        }
+        if paths.is_empty() { None } else { Some(paths) }
     }
 }
 
@@ -168,11 +174,7 @@ pub(crate) fn parse_file_uri_list(raw: &str) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for line in raw.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with('#')
-            || trimmed == "copy"
-            || trimmed == "cut"
-        {
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "copy" || trimmed == "cut" {
             continue;
         }
         let Some(rest) = trimmed.strip_prefix("file://") else {
@@ -249,7 +251,11 @@ pub(crate) fn change_count() -> u64 {
 pub(crate) fn read_update(last_count: u64, initial: bool) -> Option<(u64, Content)> {
     let mut guard = state_lock().lock().ok()?;
 
-    if let Some(paths) = guard.x11_files.as_ref().and_then(X11FileReader::read_copied_files) {
+    if let Some(paths) = guard
+        .x11_files
+        .as_ref()
+        .and_then(X11FileReader::read_copied_files)
+    {
         let joined = paths
             .iter()
             .filter_map(|p| p.to_str())
@@ -375,10 +381,16 @@ mod tests {
     fn parses_gnome_and_uri_list_files() {
         let tmp = std::env::temp_dir().join("clip-uri-test.txt");
         std::fs::write(&tmp, b"ok").unwrap();
-        let uri = format!("copy\nfile://{}\n# comment\nhttp://ignore.me/a\n", tmp.display());
+        let uri = format!(
+            "copy\nfile://{}\n# comment\nhttp://ignore.me/a\n",
+            tmp.display()
+        );
         let parsed = parse_file_uri_list(&uri);
         assert_eq!(parsed, vec![tmp.clone()]);
         std::fs::remove_file(tmp).ok();
-        assert_eq!(percent_decode("/tmp/hello%20%E4%B8%AD%E6%96%87").as_deref(), Some("/tmp/hello 中文"));
+        assert_eq!(
+            percent_decode("/tmp/hello%20%E4%B8%AD%E6%96%87").as_deref(),
+            Some("/tmp/hello 中文")
+        );
     }
 }

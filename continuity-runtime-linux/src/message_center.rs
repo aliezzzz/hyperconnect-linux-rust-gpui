@@ -169,6 +169,9 @@ mod tests {
     #[test]
     fn file_announcement_never_becomes_text() {
         let p = file_payload("clip.png", 3, &[157]).unwrap();
-        assert!(matches!(clipboard_event(&p), Some(ClipboardEvent::Unsupported)));
+        assert!(matches!(
+            clipboard_event(&p),
+            Some(ClipboardEvent::Unsupported)
+        ));
     }
 }

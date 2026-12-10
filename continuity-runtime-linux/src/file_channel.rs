@@ -4,7 +4,10 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
     aead::{Aead, KeyInit},
 };
-use p256::ecdsa::{Signature, SigningKey, VerifyingKey, signature::{Signer, Verifier}};
+use p256::ecdsa::{
+    Signature, SigningKey, VerifyingKey,
+    signature::{Signer, Verifier},
+};
 use sha2::{Digest, Sha256};
 use std::{collections::VecDeque, path::PathBuf, sync::Arc};
 
@@ -314,11 +317,8 @@ impl FileReceiver {
             }
             let bytes = offer.read(send.index, send.offset)?;
             let ending = bytes.is_empty();
-            let message = crate::file_transport::sdk_data(
-                send.id,
-                i64::try_from(send.offset)?,
-                &bytes,
-            )?;
+            let message =
+                crate::file_transport::sdk_data(send.id, i64::try_from(send.offset)?, &bytes)?;
             reliable.send(&crate::file_transport::seal(&self.transfer_key, &message)?)?;
             send.offset += bytes.len() as u64;
             send.ending = ending;
@@ -533,8 +533,7 @@ impl FileReceiver {
                                         3 => {
                                             anyhow::ensure!(
                                                 send.ready
-                                                    && send.offset
-                                                        == offer.check(send.index)?.size,
+                                                    && send.offset == offer.check(send.index)?.size,
                                                 "Premature clipboard completion"
                                             );
                                             self.sends.retain(|s| s.id != id);
@@ -626,9 +625,9 @@ impl FileReceiver {
                                         .any(|(id, i, _)| *id == offer.id && *i == index)
                                     {
                                         anyhow::ensure!(
-                                            self.receivers.iter().all(|(id, i, _)| *id
-                                                != offer.id
-                                                && *i != index),
+                                            self.receivers
+                                                .iter()
+                                                .all(|(id, i, _)| *id != offer.id && *i != index),
                                             "Conflicting file stream identity"
                                         );
                                         self.receivers.push((

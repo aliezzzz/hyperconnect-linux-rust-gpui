@@ -1,69 +1,69 @@
-pkgname=hyperconnect-ai
-pkgver=2.0.5.610
+# Maintainer: HyperConnect GPUI contributors
+pkgname=hyperconnect-gpui
+pkgver=0.1.0
 pkgrel=1
-pkgdesc="Xiaomi HyperConnect AI (小米互联服务) Linux port with native Continuity runtime"
+pkgdesc="Xiaomi HyperConnect continuity client for Linux (GPUI)"
 arch=('x86_64' 'aarch64')
-url="https://github.com/"
-license=('custom:PolyForm-Strict-1.0.0')
-depends=('gtk3' 'libnotify' 'nss' 'libxss' 'libxtst' 'xdg-utils' 'at-spi2-core' 'libdrm' 'mesa' 'alsa-lib' 'libsecret' 'sqlite')
-optdepends=(
-  'scrcpy: screen mirroring & app windows (required on ARM64)'
-  'android-tools: adb wireless debugging & USB mirroring'
-  'ripgrep: fast code search'
-  'git: repository tools'
-  'python: script tools'
+url="https://github.com/aliezzzz/hyperconnect-linux-rust-gpui"
+license=('custom')
+depends=(
+  gtk3
+  webkit2gtk-4.1
+  libxkbcommon
+  libxkbcommon-x11
+  wayland
+  libx11
+  vulkan-icd-loader
+  libglvnd
+  mesa
+  libdrm
+  alsa-lib
+  libnotify
+  libsecret
+  xdg-utils
+  fontconfig
+  ca-certificates
 )
-options=('!strip' '!debug')
-PKGEXT='.pkg.tar.zst'
+optdepends=('noto-fonts-cjk: Chinese UI text')
+source=()
+sha256sums=()
+
+build() {
+  cd "$startdir/../.."
+  cargo build --release \
+    -p hyperconnect-gpui \
+    -p xiaomi-login-webkit \
+    -p mi-continuity-linux
+}
 
 package() {
-  local default_dir="HyperConnect_AI"
-  if [[ "${CARCH}" == "aarch64" && -d "${HYPERCONNECT_LOCAL_DIR:-$startdir/../..}/HyperConnect_AI-arm64" ]]; then
-    default_dir="HyperConnect_AI-arm64"
-  fi
-  local src_root="${HYPERCONNECT_APP_SRC:-${HYPERCONNECT_LOCAL_DIR:-$startdir/../..}/${default_dir}}"
-  if [[ ! -d "$src_root" || ! -x "$src_root/hyperConnect" ]]; then
-    echo "Error: $src_root/hyperConnect not found." >&2
-    return 1
-  fi
+  cd "$startdir/../.."
+  install -Dm755 target/release/hyperconnect-gpui "$pkgdir/opt/hyperconnect-gpui/hyperconnect-gpui"
+  install -Dm755 target/release/xiaomi-login-webkit "$pkgdir/opt/hyperconnect-gpui/xiaomi-login-webkit"
+  install -Dm755 target/release/mi-continuity-linux "$pkgdir/opt/hyperconnect-gpui/mi-continuity-linux"
 
-  install -d "$pkgdir/opt/hyperconnect-ai" \
-             "$pkgdir/usr/bin" \
-             "$pkgdir/usr/share/applications" \
-             "$pkgdir/usr/share/icons/hicolor/256x256/apps"
-
-  cp -a "$src_root/." "$pkgdir/opt/hyperconnect-ai/"
-
-  cat > "$pkgdir/opt/hyperconnect-ai/hyperconnect-ai" <<'EOF'
+  install -Dm755 /dev/stdin "$pkgdir/usr/bin/hyperconnect-gpui" <<'WRAPPER'
 #!/usr/bin/env bash
-export ELECTRON_OZONE_PLATFORM_HINT="${ELECTRON_OZONE_PLATFORM_HINT:-auto}"
-if [[ -z "${MICLAW_INTERCONNECT_HOST:-}" && -x /opt/hyperconnect-ai/resources/native-interconnect/linux/mi-continuity-linux ]]; then
-  export MICLAW_INTERCONNECT_HOST="/opt/hyperconnect-ai/resources/native-interconnect/linux/mi-continuity-linux"
-fi
-exec /opt/hyperconnect-ai/hyperConnect "$@"
-EOF
-  chmod 0755 "$pkgdir/opt/hyperconnect-ai/hyperconnect-ai"
-  ln -s /opt/hyperconnect-ai/hyperconnect-ai "$pkgdir/usr/bin/hyperconnect-ai"
+exec /opt/hyperconnect-gpui/hyperconnect-gpui "$@"
+WRAPPER
 
-  if [[ -f "$pkgdir/opt/hyperconnect-ai/chrome-sandbox" ]]; then
-    chmod 4755 "$pkgdir/opt/hyperconnect-ai/chrome-sandbox" || true
-  fi
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/hyperconnect-gpui/LICENSE"
 
-  install -Dm644 "$src_root/resources/icons/png/256x256.png" \
-                 "$pkgdir/usr/share/icons/hicolor/256x256/apps/hyperconnect-ai.png"
+  install -Dm644 assets/hyperconnect-gpui.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/hyperconnect-gpui.svg"
+  install -Dm644 assets/hyperconnect-gpui.png \
+    "$pkgdir/usr/share/icons/hicolor/256x256/apps/hyperconnect-gpui.png"
 
-  cat > "$pkgdir/usr/share/applications/hyperconnect-ai.desktop" <<'EOF'
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/hyperconnect-gpui.desktop" <<'DESKTOP'
 [Desktop Entry]
 Type=Application
-Name=小米互联服务 (HyperConnect AI)
-Name[zh_CN]=小米互联服务
-GenericName=HyperConnect AI
-Comment=Xiaomi HyperConnect & Super XiaoAi AI Assistant (Linux Port)
-Exec=/usr/bin/hyperconnect-ai %U
-Icon=hyperconnect-ai
+Name=HyperConnect (GPUI)
+GenericName=Xiaomi HyperConnect client
+Comment=File transfer and clipboard continuity with HyperOS devices
+Exec=/usr/bin/hyperconnect-gpui
+Icon=hyperconnect-gpui
 Terminal=false
 Categories=Utility;Network;
-StartupWMClass=小米互联服务
-EOF
-  chmod 0644 "$pkgdir/usr/share/applications/hyperconnect-ai.desktop"
+StartupWMClass=hyperconnect-gpui
+DESKTOP
 }

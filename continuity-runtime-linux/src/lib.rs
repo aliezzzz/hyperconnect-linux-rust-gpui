@@ -14,7 +14,6 @@ pub mod mdns;
 pub mod message_center;
 pub mod networking;
 pub mod private;
-pub mod scrcpy;
 pub mod share_queue;
 pub mod share_sender;
 pub mod transport;

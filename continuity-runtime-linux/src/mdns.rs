@@ -20,12 +20,6 @@ pub struct DiscoveredEndpoint {
     pub last_seen: Instant,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct AdbServiceEndpoints {
-    pub connect: Vec<SocketAddr>,
-    pub pairing: Vec<SocketAddr>,
-}
-
 pub fn is_usable_lan_ipv4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     // Exclude loopback, link-local (169.254.0.0/16), and benchmark/proxy TUN ranges (198.18.0.0/15)
@@ -131,15 +125,17 @@ pub struct MdnsBrowser {
     ifaces: Vec<Ipv4Addr>,
     unicast_peers: Vec<IpAddr>,
     endpoints: HashMap<String, DiscoveredEndpoint>,
-    adb_connect: HashMap<String, (SocketAddr, Instant)>,
-    adb_pairing: HashMap<String, (SocketAddr, Instant)>,
     last_query: Instant,
 }
 
 fn bind_mdns_socket() -> anyhow::Result<UdpSocket> {
     use std::os::fd::FromRawFd;
     unsafe {
-        let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0);
+        let fd = libc::socket(
+            libc::AF_INET,
+            libc::SOCK_DGRAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            0,
+        );
         if fd < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
@@ -205,7 +201,11 @@ impl MdnsBrowser {
     pub fn new() -> anyhow::Result<Self> {
         let socket = bind_mdns_socket()?;
         let ifaces = local_ipv4_interfaces();
-        eprintln!("[mDNS] Bound socket {:?}, interfaces: {:?}", socket.local_addr(), ifaces);
+        eprintln!(
+            "[mDNS] Bound socket {:?}, interfaces: {:?}",
+            socket.local_addr(),
+            ifaces
+        );
         for ip in &ifaces {
             if let Err(e) = socket.join_multicast_v4(&MDNS_ADDR, ip) {
                 eprintln!("[mDNS] join_multicast_v4({ip}) failed: {e}");
@@ -216,8 +216,6 @@ impl MdnsBrowser {
             ifaces,
             unicast_peers: Vec::new(),
             endpoints: HashMap::new(),
-            adb_connect: HashMap::new(),
-            adb_pairing: HashMap::new(),
             last_query: Instant::now() - Duration::from_secs(60),
         };
         browser.send_query();
@@ -240,19 +238,11 @@ impl MdnsBrowser {
         }
         // Send separate QDCOUNT=1 packets because Xiaomi's lyra-mdns-core ignores multi-question mDNS queries.
         // Set QU bit (0x8001) on unicast probes so Android mDNS responders answer directly.
-        let services = [
-            "_lyra-mdns._udp.local",
-            "_adb-tls-connect._tcp.local",
-            "_adb-tls-pairing._tcp.local",
-        ];
-        let mcast_packets: Vec<Vec<u8>> = services
-            .iter()
-            .map(|s| build_ptr_query(s, false))
-            .collect();
-        let ucast_packets: Vec<Vec<u8>> = services
-            .iter()
-            .map(|s| build_ptr_query(s, true))
-            .collect();
+        let services = ["_lyra-mdns._udp.local"];
+        let mcast_packets: Vec<Vec<u8>> =
+            services.iter().map(|s| build_ptr_query(s, false)).collect();
+        let ucast_packets: Vec<Vec<u8>> =
+            services.iter().map(|s| build_ptr_query(s, true)).collect();
         let dest = SocketAddrV4::new(MDNS_ADDR, MDNS_PORT);
         for ip in &self.ifaces {
             unsafe {
@@ -284,18 +274,6 @@ impl MdnsBrowser {
             }
         }
         self.last_query = Instant::now();
-    }
-
-    pub fn adb_endpoints(&mut self) -> AdbServiceEndpoints {
-        let now = Instant::now();
-        self.adb_connect
-            .retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(30));
-        self.adb_pairing
-            .retain(|_, (_, ts)| now.duration_since(*ts) < Duration::from_secs(30));
-        AdbServiceEndpoints {
-            connect: self.adb_connect.values().map(|(a, _)| *a).collect(),
-            pairing: self.adb_pairing.values().map(|(a, _)| *a).collect(),
-        }
     }
 
     pub fn poll(&mut self) -> Vec<DiscoveredEndpoint> {
@@ -388,34 +366,6 @@ impl MdnsBrowser {
             }
         }
 
-        for (instance, (target, port)) in &srv_records {
-            if *port == 0 {
-                continue;
-            }
-            let ip = a_records
-                .get(target)
-                .copied()
-                .map(IpAddr::V4)
-                .unwrap_or(src_ip);
-            let addr = SocketAddr::new(ip, *port);
-            if is_local_address(addr) {
-                continue;
-            }
-            if instance.contains("._adb-tls-connect._tcp") {
-                if !self.adb_connect.contains_key(instance) {
-                    eprintln!("[mDNS] Discovered wireless ADB connect service: {addr} ({instance})");
-                }
-                self.adb_connect
-                    .insert(instance.clone(), (addr, Instant::now()));
-            } else if instance.contains("._adb-tls-pairing._tcp") {
-                if !self.adb_pairing.contains_key(instance) {
-                    eprintln!("[mDNS] Discovered wireless ADB pairing service: {addr} ({instance})");
-                }
-                self.adb_pairing
-                    .insert(instance.clone(), (addr, Instant::now()));
-            }
-        }
-
         for (name, txts) in txt_records {
             if !name.contains("_lyra-mdns._udp") {
                 continue;
@@ -471,58 +421,6 @@ impl MdnsBrowser {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn build_srv_and_a_packet(instance: &str, host: &str, ip: [u8; 4], port: u16) -> Vec<u8> {
-        let mut pkt = vec![0, 0, 0x84, 0, 0, 0, 0, 2, 0, 0, 0, 0];
-        // Answer 1: SRV (type 33)
-        pkt.extend(encode_dns_name(instance));
-        pkt.extend([0x00, 0x21, 0x00, 0x01]);
-        pkt.extend([0, 0, 0, 120]);
-        let target_enc = encode_dns_name(host);
-        let rdlen = (6 + target_enc.len()) as u16;
-        pkt.extend(rdlen.to_be_bytes());
-        pkt.extend([0, 0, 0, 0]);
-        pkt.extend(port.to_be_bytes());
-        pkt.extend(target_enc);
-        // Answer 2: A (type 1)
-        pkt.extend(encode_dns_name(host));
-        pkt.extend([0x00, 0x01, 0x00, 0x01]);
-        pkt.extend([0, 0, 0, 120]);
-        pkt.extend([0, 4]);
-        pkt.extend(ip);
-        pkt
-    }
-
-    #[test]
-    fn ingests_wireless_adb_connect_and_pairing_srv_records() {
-        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let mut browser = MdnsBrowser {
-            socket: sock,
-            ifaces: vec![],
-            unicast_peers: vec![],
-            endpoints: HashMap::new(),
-            adb_connect: HashMap::new(),
-            adb_pairing: HashMap::new(),
-            last_query: Instant::now(),
-        };
-        let p_conn = build_srv_and_a_packet(
-            "adb-501b74b8._adb-tls-connect._tcp.local",
-            "redmi.local",
-            [192, 168, 1, 2],
-            41234,
-        );
-        let p_pair = build_srv_and_a_packet(
-            "adb-501b74b8._adb-tls-pairing._tcp.local",
-            "redmi.local",
-            [192, 168, 1, 2],
-            37891,
-        );
-        browser.ingest_packet(&p_conn, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)));
-        browser.ingest_packet(&p_pair, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)));
-        let eps = browser.adb_endpoints();
-        assert_eq!(eps.connect, vec!["192.168.1.2:41234".parse().unwrap()]);
-        assert_eq!(eps.pairing, vec!["192.168.1.2:37891".parse().unwrap()]);
-    }
 
     #[test]
     fn filters_tun_and_builds_single_question_ptr_queries() {

@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = [
+    "continuity-runtime-linux",
+    "hyperconnect-gpui",
+    "xiaomi-login-webkit",
+]
+
+# GPUI 0.3.0 uses two library features that are still unstable on our stable
+# toolchain. See vendor/README.md for the exact, minimal patches.
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
+gpui-macros = { path = "vendor/gpui-macros" }
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }

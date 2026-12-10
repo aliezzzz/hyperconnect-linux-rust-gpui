@@ -76,7 +76,9 @@ pub fn enqueue(
 ) -> Arc<AtomicBool> {
     let cancel_flag = Arc::new(AtomicBool::new(false));
     if let Ok(mut guard) = state().lock() {
-        guard.cancels.insert(operation_id.clone(), cancel_flag.clone());
+        guard
+            .cancels
+            .insert(operation_id.clone(), cancel_flag.clone());
         guard.jobs.push_back(PendingJob {
             operation_id,
             device_id,
@@ -249,10 +251,7 @@ impl Request {
     }
 
     pub fn log(&self, event: &str, detail: &str) {
-        eprintln!(
-            "[ShareSender:{}] {}: {}",
-            self.operation_id, event, detail
-        );
+        eprintln!("[ShareSender:{}] {}: {}", self.operation_id, event, detail);
     }
 
     pub fn fail(&mut self, message: &str) -> anyhow::Result<()> {

@@ -2,165 +2,126 @@
 set -euo pipefail
 
 DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-PKG_NAME="hyperconnect-ai"
-PKG_VER="2.0.5.610"
-PKG_REL="1"
+PKG_VER="0.1.0"
 RAW_ARCH="${TARGET_ARCH:-$(uname -m)}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --arch)
-      RAW_ARCH="$2"
-      shift 2
-      ;;
-    --arch=*)
-      RAW_ARCH="${1#*=}"
-      shift
-      ;;
-    *)
-      echo "Unknown option: $1" >&2
-      exit 1
-      ;;
+    --arch) RAW_ARCH="$2"; shift 2 ;;
+    --arch=*) RAW_ARCH="${1#*=}"; shift ;;
+    *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
 done
 
 case "$RAW_ARCH" in
-  x86_64|amd64|x64)
-    RPM_ARCH="x86_64"
-    ELF_EXPECT="x86-64"
-    APP_SRC="${APP_SRC:-$DIR/HyperConnect_AI}"
-    ;;
-  aarch64|arm64)
-    RPM_ARCH="aarch64"
-    ELF_EXPECT="ARM aarch64"
-    APP_SRC="${APP_SRC:-$DIR/HyperConnect_AI-arm64}"
-    ;;
-  *)
-    echo "Unsupported architecture: $RAW_ARCH" >&2
-    exit 1
-    ;;
+  x86_64|amd64|x64) RPM_ARCH="x86_64" ;;
+  aarch64|arm64) RPM_ARCH="aarch64" ;;
+  *) echo "Unsupported architecture: $RAW_ARCH" >&2; exit 1 ;;
 esac
-
-RPM_NAME="${PKG_NAME}-${PKG_VER}-${PKG_REL}.${RPM_ARCH}.rpm"
-
-if [[ ! -d "$APP_SRC" || ! -x "$APP_SRC/hyperConnect" ]]; then
-  echo "Error: $APP_SRC/hyperConnect not found." >&2
-  if [[ "$RPM_ARCH" == "aarch64" ]]; then
-    echo "Hint: run ./prepare-arm64.sh first to generate $DIR/HyperConnect_AI-arm64." >&2
-  fi
+HOST_ARCH="$(uname -m)"
+if [[ "$RPM_ARCH" != "$HOST_ARCH" && ! ( "$HOST_ARCH" == "amd64" && "$RPM_ARCH" == "x86_64" ) && ! ( "$HOST_ARCH" == "arm64" && "$RPM_ARCH" == "aarch64" ) ]]; then
+  echo "Error: native packaging only: requested $RPM_ARCH on $HOST_ARCH host." >&2
   exit 1
 fi
-
-if ! file "$APP_SRC/hyperConnect" | grep -q "$ELF_EXPECT"; then
-  echo "Error: $APP_SRC/hyperConnect does not match target arch ($ELF_EXPECT):" >&2
-  file "$APP_SRC/hyperConnect" >&2
-  exit 1
-fi
-
 if ! command -v rpmbuild >/dev/null 2>&1; then
-  echo "Error: rpmbuild not found. Install the 'rpm' package first." >&2
+  echo "Error: rpmbuild not found." >&2
   exit 1
 fi
 
-STAGE="$(mktemp -d /tmp/hyperconnect-rpm.XXXXXX)"
-trap 'rm -rf "$STAGE"' EXIT
+cd "$DIR"
+cargo build --release -p hyperconnect-gpui -p xiaomi-login-webkit -p mi-continuity-linux
 
-echo "[1/3] Preparing RPM build tree (${RPM_ARCH})..."
-mkdir -p "$STAGE"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
+TOP="$(mktemp -d /tmp/hyperconnect-gpui-rpm.XXXXXX)"
+trap 'rm -rf "$TOP"' EXIT
+mkdir -p "$TOP"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
 
-SPEC_FILE="$STAGE/SPECS/${PKG_NAME}.spec"
-cat > "$SPEC_FILE" <<EOF
-%global debug_package %{nil}
-%global __os_install_post %{nil}
-%global _build_id_links none
-
-Name:           ${PKG_NAME}
-Version:        ${PKG_VER}
-Release:        ${PKG_REL}
-Summary:        Xiaomi HyperConnect AI (小米互联服务) Linux port
-License:        PolyForm-Strict-1.0.0
-URL:            https://github.com/
-AutoReqProv:    no
-Requires:       gtk3, libnotify, nss, libXScrnSaver, libXtst, xdg-utils, at-spi2-core, libdrm, mesa-libgbm, alsa-lib, libsecret, sqlite-libs
-Recommends:     scrcpy, android-tools
+cat > "$TOP/SPECS/hyperconnect-gpui.spec" <<SPEC
+Name:           hyperconnect-gpui
+Version:        $PKG_VER
+Release:        1%{?dist}
+Summary:        Xiaomi HyperConnect continuity client for Linux
+License:        Proprietary
+BuildArch:      $RPM_ARCH
+Requires:       gtk3
+Requires:       webkit2gtk4.1
+Requires:       xkbcommon
+Requires:       libxkbcommon-x11
+Requires:       wayland
+Requires:       libX11
+Requires:       vulkan-loader
+Requires:       mesa-libEGL
+Requires:       mesa-libgbm
+Requires:       libdrm
+Requires:       alsa-lib
+Requires:       libnotify
+Requires:       libsecret
+Requires:       xdg-utils
+Requires:       fontconfig
+Requires:       ca-certificates
+Recommends:     google-noto-sans-cjk-fonts
 
 %description
-Unofficial Linux (${RPM_ARCH}) port of Xiaomi HyperConnect AI (miclaw / Super XiaoAi)
-with native Rust Continuity runtime (mi-continuity-linux) and scrcpy integration.
+Native GPUI client for Xiaomi HyperConnect: account login, LAN device
+discovery, two-way file transfer and cross-device clipboard.
 
 %install
-mkdir -p %{buildroot}/opt/hyperconnect-ai \
-         %{buildroot}/usr/bin \
-         %{buildroot}/usr/share/applications \
-         %{buildroot}/usr/share/icons/hicolor/256x256/apps
-
-cp -a "${APP_SRC}/." %{buildroot}/opt/hyperconnect-ai/
-
-cat > %{buildroot}/opt/hyperconnect-ai/hyperconnect-ai <<'WRAPPER'
+mkdir -p %{buildroot}/opt/hyperconnect-gpui
+mkdir -p %{buildroot}/usr/bin
+mkdir -p %{buildroot}/usr/share/applications
+mkdir -p %{buildroot}/usr/share/icons/hicolor/scalable/apps
+mkdir -p %{buildroot}/usr/share/icons/hicolor/256x256/apps
+mkdir -p %{buildroot}/usr/share/licenses/hyperconnect-gpui
+install -m755 $DIR/target/release/hyperconnect-gpui %{buildroot}/opt/hyperconnect-gpui/hyperconnect-gpui
+install -m755 $DIR/target/release/xiaomi-login-webkit %{buildroot}/opt/hyperconnect-gpui/xiaomi-login-webkit
+install -m755 $DIR/target/release/mi-continuity-linux %{buildroot}/opt/hyperconnect-gpui/mi-continuity-linux
+install -m644 $DIR/LICENSE %{buildroot}/usr/share/licenses/hyperconnect-gpui/LICENSE
+install -m644 $DIR/assets/hyperconnect-gpui.svg %{buildroot}/usr/share/icons/hicolor/scalable/apps/hyperconnect-gpui.svg
+/usr/share/icons/hicolor/256x256/apps/hyperconnect-gpui.png
+/usr/share/licenses/hyperconnect-gpui/LICENSE
+install -m644 $DIR/assets/hyperconnect-gpui.png %{buildroot}/usr/share/icons/hicolor/256x256/apps/hyperconnect-gpui.png
+/usr/share/licenses/hyperconnect-gpui/LICENSE
+cat > %{buildroot}/usr/bin/hyperconnect-gpui <<'WRAPPER'
 #!/usr/bin/env bash
-export ELECTRON_OZONE_PLATFORM_HINT="\${ELECTRON_OZONE_PLATFORM_HINT:-auto}"
-if [[ -z "\${MICLAW_INTERCONNECT_HOST:-}" && -x /opt/hyperconnect-ai/resources/native-interconnect/linux/mi-continuity-linux ]]; then
-  export MICLAW_INTERCONNECT_HOST="/opt/hyperconnect-ai/resources/native-interconnect/linux/mi-continuity-linux"
-fi
-exec /opt/hyperconnect-ai/hyperConnect "\$@"
+exec /opt/hyperconnect-gpui/hyperconnect-gpui "\$@"
 WRAPPER
-chmod 0755 %{buildroot}/opt/hyperconnect-ai/hyperconnect-ai
-ln -s /opt/hyperconnect-ai/hyperconnect-ai %{buildroot}/usr/bin/hyperconnect-ai
-
-cp -f "${APP_SRC}/resources/icons/png/256x256.png" \
-      %{buildroot}/usr/share/icons/hicolor/256x256/apps/hyperconnect-ai.png
-
-cat > %{buildroot}/usr/share/applications/hyperconnect-ai.desktop <<'DESKTOP'
+chmod 0755 %{buildroot}/usr/bin/hyperconnect-gpui
+cat > %{buildroot}/usr/share/applications/hyperconnect-gpui.desktop <<'DESKTOP'
 [Desktop Entry]
 Type=Application
-Name=小米互联服务 (HyperConnect AI)
-Name[zh_CN]=小米互联服务
-GenericName=HyperConnect AI
-Comment=Xiaomi HyperConnect & Super XiaoAi AI Assistant (Linux Port)
-Exec=/usr/bin/hyperconnect-ai %U
-Icon=hyperconnect-ai
+Name=HyperConnect (GPUI)
+GenericName=Xiaomi HyperConnect client
+Comment=File transfer and clipboard continuity with HyperOS devices
+Exec=/usr/bin/hyperconnect-gpui
+Icon=hyperconnect-gpui
 Terminal=false
 Categories=Utility;Network;
-StartupWMClass=小米互联服务
+StartupWMClass=hyperconnect-gpui
 DESKTOP
-chmod 0644 %{buildroot}/usr/share/applications/hyperconnect-ai.desktop
-
-%post
-if [ -f /opt/hyperconnect-ai/chrome-sandbox ]; then
-  chown root:root /opt/hyperconnect-ai/chrome-sandbox || true
-  chmod 4755 /opt/hyperconnect-ai/chrome-sandbox || true
-fi
-if command -v update-desktop-database >/dev/null 2>&1; then
-  update-desktop-database -q /usr/share/applications || true
-fi
-if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-  gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
-fi
-
-%postun
-if command -v update-desktop-database >/dev/null 2>&1; then
-  update-desktop-database -q /usr/share/applications || true
-fi
-if command -v gtk-update-icon-cache >/dev/null 2>&1; then
-  gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
-fi
+chmod 0644 %{buildroot}/usr/share/applications/hyperconnect-gpui.desktop
 
 %files
-%defattr(-,root,root,-)
-/opt/hyperconnect-ai
-/usr/bin/hyperconnect-ai
-/usr/share/applications/hyperconnect-ai.desktop
-/usr/share/icons/hicolor/256x256/apps/hyperconnect-ai.png
-EOF
+/opt/hyperconnect-gpui
+/usr/bin/hyperconnect-gpui
+/usr/share/applications/hyperconnect-gpui.desktop
+/usr/share/icons/hicolor/scalable/apps/hyperconnect-gpui.svg
+/usr/share/icons/hicolor/256x256/apps/hyperconnect-gpui.png
+/usr/share/licenses/hyperconnect-gpui/LICENSE
 
-echo "[2/3] Building ${RPM_NAME}..."
-rpmbuild --define "_topdir $STAGE" \
-         --define "_binary_payload w6T0.xzdio" \
-         --target "$RPM_ARCH" \
-         -bb "$SPEC_FILE"
+%post
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t /usr/share/icons/hicolor || true
+fi
 
-cp -f "$STAGE/RPMS/${RPM_ARCH}/${RPM_NAME}" "$DIR/${RPM_NAME}"
+%preun
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q /usr/share/applications || true
+fi
+SPEC
 
-echo "[3/3] RPM package created:"
-ls -lh "$DIR/${RPM_NAME}"
-rpm -qip "$DIR/${RPM_NAME}"
+rpmbuild -bb --define "_topdir $TOP" "$TOP/SPECS/hyperconnect-gpui.spec" >/dev/null
+RPM_FILE="$(find "$TOP/RPMS" -type f -name '*.rpm' | head -n1)"
+cp -f "$RPM_FILE" "$DIR/"
+echo "Built: $DIR/$(basename "$RPM_FILE")"

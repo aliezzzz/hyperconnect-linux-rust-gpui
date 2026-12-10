@@ -86,7 +86,10 @@ pub fn login_with_passtoken(
         None,
         &[
             ("Cookie", &cookie),
-            ("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) HyperConnect/2.0"),
+            (
+                "User-Agent",
+                "Mozilla/5.0 (X11; Linux x86_64) HyperConnect/2.0",
+            ),
         ],
         15,
     )?;
@@ -136,7 +139,10 @@ pub fn login_with_passtoken(
     let r2 = http::request(
         sts_url.as_str(),
         None,
-        &[("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) HyperConnect/2.0")],
+        &[(
+            "User-Agent",
+            "Mozilla/5.0 (X11; Linux x86_64) HyperConnect/2.0",
+        )],
         15,
     )?;
     anyhow::ensure!(r2.status == 200, "STS HTTP status {}", r2.status);

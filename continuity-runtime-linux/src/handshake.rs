@@ -26,6 +26,7 @@ pub struct SessionConfig {
     pub receive_dir: PathBuf,
     pub session: account::Session,
     pub mitalk_id: Option<String>,
+    pub clipboard_enabled: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -397,7 +398,8 @@ fn networking_probe(
     device.extend(integer(21, 128));
     device.extend(message(23, device_id.as_bytes()));
     device.extend(integer(10, 5));
-    for service in crate::networking::Service::local_services_with_mitalk(cfg.mitalk_id.as_deref()) {
+    for service in crate::networking::Service::local_services_with_mitalk(cfg.mitalk_id.as_deref())
+    {
         device.extend(message(14, &service.encode()?));
     }
     let certificate =
@@ -523,9 +525,8 @@ pub fn sync_target(
             share_scan = Instant::now();
             if let Ok(Some(request)) = crate::share_queue::Request::next_for(target) {
                 let sender = crate::share_sender::Sender::new(request)?;
-                let signing = p256::ecdsa::SigningKey::from_slice(
-                    &STANDARD.decode(&identity.private_key)?,
-                )?;
+                let signing =
+                    p256::ecdsa::SigningKey::from_slice(&STANDARD.decode(&identity.private_key)?)?;
                 let inner = crate::file_channel::sync_reply_for_service(
                     active_key.as_ref().unwrap(),
                     &signing,
@@ -592,7 +593,11 @@ pub fn sync_target(
             }
         }
 
-        if network_ready && active_key.is_some() && clipboard_scan.elapsed() >= Duration::from_millis(350) {
+        if network_ready
+            && cfg.clipboard_enabled
+            && active_key.is_some()
+            && clipboard_scan.elapsed() >= Duration::from_millis(350)
+        {
             clipboard_scan = Instant::now();
             let snapshot = crate::clipboard::read_update(clipboard_count, initial_clipboard);
             initial_clipboard = false;
@@ -611,7 +616,9 @@ pub fn sync_target(
                     | crate::clipboard::Content::Image(_)) => {
                         let image = matches!(&content, crate::clipboard::Content::Image(_));
                         sequence = (sequence % 127) + 1;
-                        if let Ok(offer) = crate::clipboard_files::Offer::from_content(content, sequence) {
+                        if let Ok(offer) =
+                            crate::clipboard_files::Offer::from_content(content, sequence)
+                        {
                             let _ = transport.send(&encrypted_payload(
                                 active_key.as_ref().unwrap(),
                                 &offer.announcement(),
@@ -629,10 +636,8 @@ pub fn sync_target(
                 if let Some(text) = text.filter(|t| Some(t) != last_text.as_ref()) {
                     sequence = (sequence % 127) + 1;
                     if let Some(payload) = crate::message_center::text_payload(&text, sequence) {
-                        transport.send(&encrypted_payload(
-                            active_key.as_ref().unwrap(),
-                            &payload,
-                        )?)?;
+                        transport
+                            .send(&encrypted_payload(active_key.as_ref().unwrap(), &payload)?)?;
                         on_event(SyncEvent::ClipboardSent(text.len()));
                     }
                     last_text = Some(text);
@@ -774,7 +779,8 @@ pub fn sync_target(
                 }
             }
             if let Some(peer) = peer_key.as_ref() {
-                if let Ok(Some(incoming)) = crate::file_channel::incoming(logical, session_key, peer)
+                if let Ok(Some(incoming)) =
+                    crate::file_channel::incoming(logical, session_key, peer)
                 {
                     if outgoing.is_some() {
                         continue;
@@ -973,11 +979,14 @@ pub fn sync_target(
                         eprintln!("[Continuity] Peer services: {:?}", summary);
                         on_event(SyncEvent::PeerCapabilities(peer));
                     }
-                    if let Some(ev) = crate::message_center::clipboard_event(&plaintext) {
+                    if let Some(ev) = crate::message_center::clipboard_event(&plaintext)
+                        .filter(|_| cfg.clipboard_enabled)
+                    {
                         if let crate::message_center::ClipboardEvent::Text(text) = ev {
                             if last_text.as_deref() != Some(text) {
                                 clipboard_offer = None;
-                                if file_service.is_some_and(crate::file_channel::clipboard_service) {
+                                if file_service.is_some_and(crate::file_channel::clipboard_service)
+                                {
                                     port_probe = None;
                                     file_connection = None;
                                     file_port_binding = None;

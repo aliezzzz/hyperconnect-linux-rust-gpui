@@ -35,8 +35,15 @@ impl Service {
         Self::local_services_with_mitalk(None)
     }
     pub(crate) fn local_services_with_mitalk(mitalk_id: Option<&str>) -> Vec<Self> {
-        let mut list = vec![Self::clipboard(), Self::file_discovery(), Self::file_transfer()];
-        if let Some(id) = mitalk_id.map(str::trim).filter(|s| !s.is_empty() && s.len() <= 128) {
+        let mut list = vec![
+            Self::clipboard(),
+            Self::file_discovery(),
+            Self::file_transfer(),
+        ];
+        if let Some(id) = mitalk_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+        {
             list.push(Self::assistant_file(id));
             list.push(Self::assistant_a2a(id));
         }
@@ -134,13 +141,11 @@ pub struct Peer {
 
 impl Peer {
     pub fn can_share_files(&self) -> bool {
-        self.services
-            .iter()
-            .any(|s| s.name == FILE_DISCOVERY && (s.package == PHONE_PACKAGE || s.package == PC_PACKAGE))
-            && self
-                .services
-                .iter()
-                .any(|s| s.name == FILE_TRANSFER && (s.package == PHONE_PACKAGE || s.package == PC_PACKAGE))
+        self.services.iter().any(|s| {
+            s.name == FILE_DISCOVERY && (s.package == PHONE_PACKAGE || s.package == PC_PACKAGE)
+        }) && self.services.iter().any(|s| {
+            s.name == FILE_TRANSFER && (s.package == PHONE_PACKAGE || s.package == PC_PACKAGE)
+        })
     }
 }
 

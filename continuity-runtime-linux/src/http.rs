@@ -66,7 +66,9 @@ pub fn request(
 
     use std::io::Read;
     let mut out = Vec::new();
-    resp.into_reader().take(2 * 1024 * 1024).read_to_end(&mut out)?;
+    resp.into_reader()
+        .take(2 * 1024 * 1024)
+        .read_to_end(&mut out)?;
 
     Ok(Response {
         status,
