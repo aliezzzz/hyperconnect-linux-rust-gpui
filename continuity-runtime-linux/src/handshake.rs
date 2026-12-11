@@ -22,11 +22,20 @@ use std::{
 };
 
 pub struct SessionConfig {
+    pub device_name: Option<String>,
     pub data_dir: PathBuf,
     pub receive_dir: PathBuf,
     pub session: account::Session,
     pub mitalk_id: Option<String>,
     pub clipboard_enabled: bool,
+}
+
+impl SessionConfig {
+    fn local_device_name(&self) -> String {
+        self.device_name
+            .clone()
+            .unwrap_or_else(crate::networking::local_device_name)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -382,10 +391,10 @@ fn networking_probe(
     use p256::ecdsa::{Signature, SigningKey, signature::Signer};
     use x509_cert::der::{DecodePem, Encode};
     let did = URL_SAFE_NO_PAD.decode(&identity.did)?;
-    let local_name = crate::networking::local_device_name();
+    let local_name = cfg.local_device_name();
     let mut device = message(1, local_name.as_bytes());
     device.extend(message(37, local_name.as_bytes()));
-    device.extend(integer(2, 14));
+    device.extend(integer(2, crate::networking::device_type()));
     let device_id: String = did.iter().map(|b| format!("{b:02X}")).collect();
     let account_id: String = Sha256::digest(cfg.session.user_id.as_bytes())
         .iter()
@@ -455,6 +464,7 @@ pub fn sync_target(
         u32::from_be_bytes(private::random()?),
         now,
         Some(&auth),
+        cfg.device_name.as_deref(),
     );
     on_event(SyncEvent::Connecting(target));
     let socket = UdpSocket::bind(if target.is_ipv4() {
@@ -524,7 +534,7 @@ pub fn sync_target(
         {
             share_scan = Instant::now();
             if let Ok(Some(request)) = crate::share_queue::Request::next_for(target) {
-                let sender = crate::share_sender::Sender::new(request)?;
+                let sender = crate::share_sender::Sender::new(request, cfg.local_device_name())?;
                 let signing =
                     p256::ecdsa::SigningKey::from_slice(&STANDARD.decode(&identity.private_key)?)?;
                 let inner = crate::file_channel::sync_reply_for_service(

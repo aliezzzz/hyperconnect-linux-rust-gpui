@@ -68,6 +68,7 @@ fn node<'a>(nodes: &[ft::Node<'a>], tag: u16, kind: u16) -> anyhow::Result<&'a [
 }
 
 pub(crate) struct Sender {
+    local_name: String,
     pub request: crate::share_queue::Request,
     pub nonce: u32,
     pub key: [u8; 32],
@@ -97,9 +98,10 @@ pub(crate) struct Sender {
 }
 
 impl Sender {
-    pub fn new(request: crate::share_queue::Request) -> anyhow::Result<Self> {
+    pub fn new(request: crate::share_queue::Request, local_name: String) -> anyhow::Result<Self> {
         let now = Instant::now();
         Ok(Self {
+            local_name,
             request,
             nonce: u32::from_ne_bytes(crate::private::random()?) & 0x7fff_ffff,
             key: crate::private::random()?,
@@ -217,9 +219,8 @@ impl Sender {
     }
 
     fn manifest(&self) -> anyhow::Result<Vec<u8>> {
-        let local_name = crate::networking::local_device_name();
         let mut body = wire::integer(1, 1);
-        body.extend(wire::message(2, local_name.as_bytes()));
+        body.extend(wire::message(2, self.local_name.as_bytes()));
         body.extend(wire::message(3, self.task.as_bytes()));
         for (i, source) in self.request.offer.files.iter().enumerate() {
             let mut file = wire::message(1, source.name.as_bytes());

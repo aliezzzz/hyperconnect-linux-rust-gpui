@@ -9,6 +9,7 @@ use std::{
     collections::HashMap,
     fs::OpenOptions,
     io::{Read, Write},
+    os::fd::AsRawFd,
     os::unix::{fs::OpenOptionsExt, net::UnixStream},
     path::PathBuf,
     process::{Command, Stdio},
@@ -51,6 +52,69 @@ fn daemon_binary() -> Option<PathBuf> {
             .map(|dir| dir.join("mi-continuity-linux"))
             .find(|candidate| candidate.is_file())
     })
+}
+
+pub fn stop_daemon() -> Result<()> {
+    let path = socket_path();
+    let stream = match UnixStream::connect(&path) {
+        Ok(stream) => stream,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Ok(());
+        }
+        Err(err) => return Err(err).context("无法连接当前守护进程"),
+    };
+    let expected = daemon_binary()
+        .context("找不到用于重启的 mi-continuity-linux")?
+        .canonicalize()?;
+    let mut credentials = std::mem::MaybeUninit::<libc::ucred>::uninit();
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let result = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            credentials.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error()).context("无法识别守护进程");
+    }
+    let credentials = unsafe { credentials.assume_init() };
+    anyhow::ensure!(
+        credentials.pid > 0 && credentials.uid == unsafe { libc::getuid() },
+        "套接字不属于当前用户的守护进程"
+    );
+    let running = std::fs::read_link(format!("/proc/{}/exe", credentials.pid))?;
+    // Linux appends this suffix after Cargo replaces a running executable.
+    let mut replaced = expected.as_os_str().to_owned();
+    replaced.push(" (deleted)");
+    anyhow::ensure!(
+        running == expected || running.as_os_str() == replaced,
+        "当前套接字由另一套安装占用：{}",
+        running.display()
+    );
+    if unsafe { libc::kill(credentials.pid, libc::SIGTERM) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("无法停止守护进程");
+    }
+    for _ in 0..40 {
+        if let Err(err) = UnixStream::connect(&path) {
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) {
+                return Ok(());
+            }
+            return Err(err).context("无法确认守护进程已停止");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    anyhow::bail!("等待守护进程退出超时")
 }
 
 fn ensure_daemon() {
@@ -173,7 +237,15 @@ impl RpcClient {
 
     pub fn call(&self, method: &str, params: Value) -> Result<Value> {
         if std::env::var_os("HYPERCONNECT_DEBUG").is_some() {
-            eprintln!("[rpc] -> {method} {params}");
+            let mut printable = params.clone();
+            if method == "interconnect.syncAccount" {
+                if let Some(object) = printable.as_object_mut() {
+                    if object.contains_key("passToken") {
+                        object.insert("passToken".to_owned(), Value::String("***".to_owned()));
+                    }
+                }
+            }
+            eprintln!("[rpc] -> {method} {printable}");
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = mpsc::channel();

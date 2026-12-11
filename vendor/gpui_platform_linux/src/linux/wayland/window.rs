@@ -134,6 +134,7 @@ pub struct WaylandWindowState {
     visibility: WindowVisibility,
     tiling: Tiling,
     window_bounds: Bounds<Pixels>,
+    window_aspect_ratio: Option<(u16, u16)>,
     client: WaylandClientStatePtr,
     handle: AnyWindowHandle,
     active: bool,
@@ -638,6 +639,7 @@ impl WaylandWindowState {
             visibility: WindowVisibility::Visible,
             tiling: Tiling::default(),
             window_bounds: bounds,
+            window_aspect_ratio: options.window_aspect_ratio,
             in_progress_configure: None,
             resize_throttle: false,
             client,
@@ -1124,6 +1126,9 @@ impl WaylandWindowStatePtr {
                 if let Some(mut configure) = state.in_progress_configure.take() {
                     let got_unmaximized = state.maximized && !configure.maximized;
                     let fullscreen_changed = state.fullscreen != configure.fullscreen;
+                    let restored_floating = state.window_aspect_ratio.is_some()
+                        && state.tiling != Tiling::default()
+                        && configure.tiling == Tiling::default();
                     let mode_changed = fullscreen_changed || state.maximized != configure.maximized;
                     state.fullscreen = configure.fullscreen;
                     state.maximized = configure.maximized;
@@ -1139,12 +1144,24 @@ impl WaylandWindowStatePtr {
                             state.resize_throttle = true;
                         }
                         if !configure.fullscreen && !configure.maximized {
-                            configure.size = if got_unmaximized {
+                            configure.size = if got_unmaximized || restored_floating {
                                 Some(state.window_bounds.size)
                             } else {
-                                compute_outer_size(state.inset(), configure.size, state.tiling)
+                                let geometry_size = configure.size.map(|size| {
+                                    if let Some(ratio) = state.window_aspect_ratio
+                                        && state.tiling == Tiling::default()
+                                    {
+                                        fit_window_ratio(size, ratio)
+                                    } else {
+                                        size
+                                    }
+                                });
+                                compute_outer_size(state.inset(), geometry_size, state.tiling)
                             };
-                            if let Some(size) = configure.size {
+                            if let Some(size) = configure.size
+                                && (state.window_aspect_ratio.is_none()
+                                    || state.tiling == Tiling::default())
+                            {
                                 state.window_bounds = Bounds {
                                     origin: Point::default(),
                                     size,
@@ -2597,6 +2614,17 @@ impl ResizeEdgeWaylandExt for ResizeEdge {
             ResizeEdge::TopLeft => xdg_toplevel::ResizeEdge::TopLeft,
         }
     }
+}
+
+// An interactive configure is a maximum size. Use whole ratio units so the
+// protocol's integer width and height retain the same ratio after rounding.
+fn fit_window_ratio(available: Size<Pixels>, (width, height): (u16, u16)) -> Size<Pixels> {
+    let (width, height) = (f32::from(width), f32::from(height));
+    let units = (f32::from(available.width) / width)
+        .min(f32::from(available.height) / height)
+        .floor()
+        .max(1.0);
+    size(px(units * width), px(units * height))
 }
 
 /// The configuration event is in terms of the window geometry, which we are constantly

@@ -17,6 +17,7 @@ use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
+use x509_cert::{Certificate, der::DecodePem};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
@@ -299,13 +300,21 @@ fn der(tag: u8, contents: &[u8]) -> Vec<u8> {
     out
 }
 
-pub fn device_csr(identity: &DeviceIdentity, uid: &str) -> anyhow::Result<String> {
+fn device_subject(identity: &DeviceIdentity, uid: &str, device_type: u64) -> String {
+    let account_hash =
+        URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{}{uid}", identity.did).as_bytes()));
+    format!("lyra.{account_hash}.{}.{device_type}", identity.did)
+}
+
+pub fn device_csr(
+    identity: &DeviceIdentity,
+    uid: &str,
+    device_type: u64,
+) -> anyhow::Result<String> {
     let bytes = STANDARD.decode(&identity.private_key)?;
     let key = SigningKey::from_slice(&bytes)
         .map_err(|_| anyhow::anyhow!("Invalid private signing key"))?;
-    let account_hash =
-        URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{}{uid}", identity.did).as_bytes()));
-    let cn = format!("lyra.{account_hash}.{}.14", identity.did);
+    let cn = device_subject(identity, uid, device_type);
     let mut attributes = vec![6, 3, 0x55, 4, 3];
     attributes.extend(der(0x0c, cn.as_bytes()));
     let subject = der(0x30, &der(0x31, &der(0x30, &attributes)));
@@ -334,6 +343,32 @@ pub fn device_csr(identity: &DeviceIdentity, uid: &str) -> anyhow::Result<String
     ))
 }
 
+pub fn device_certificate_matches(directory: &Path, uid: &str, device_type: u64) -> bool {
+    let Some(identity) = std::fs::read(directory.join("device.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<DeviceIdentity>(&bytes).ok())
+    else {
+        return false;
+    };
+    let expected = device_subject(&identity, uid, device_type);
+    std::fs::read(directory.join("device-cert.pem"))
+        .ok()
+        .and_then(|pem| Certificate::from_pem(&pem).ok())
+        .is_some_and(|cert| {
+            let mut names = cert
+                .tbs_certificate
+                .subject
+                .0
+                .iter()
+                .flat_map(|rdn| rdn.0.iter())
+                .filter(|attr| attr.oid.to_string() == "2.5.4.3");
+            names
+                .next()
+                .is_some_and(|attr| attr.value.value() == expected.as_bytes())
+                && names.next().is_none()
+        })
+}
+
 pub fn device_certificate(session: &Session, directory: &Path) -> anyhow::Result<()> {
     let path = directory.join("device.json");
     let identity: DeviceIdentity = if path.exists() {
@@ -348,10 +383,11 @@ pub fn device_certificate(session: &Session, directory: &Path) -> anyhow::Result
         private::save(&path, &serde_json::to_vec(&identity)?)?;
         identity
     };
-    let csr = device_csr(&identity, &session.user_id)?;
+    let device_type = crate::networking::device_type();
+    let csr = device_csr(&identity, &session.user_id, device_type)?;
     private::save(&directory.join("device.csr"), csr.as_bytes())?;
     let mut body = serde_json::to_vec(
-        &json!({"did":identity.did,"deviceType":14,"csr":csr,"uniDid":"","preDid":"","preUid":0}),
+        &json!({"did":identity.did,"deviceType":device_type,"csr":csr,"uniDid":"","preDid":"","preUid":0}),
     )?;
     body.push(b'\n');
     let result = api(

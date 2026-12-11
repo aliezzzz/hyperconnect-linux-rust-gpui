@@ -58,6 +58,8 @@ pub struct AccountStatus {
 #[serde(rename_all = "camelCase")]
 pub struct FeatureSettings {
     #[serde(default)]
+    pub device_name: Option<String>,
+    #[serde(default)]
     pub file_transfer_save_directory: Option<String>,
     #[serde(default)]
     pub download_path: Option<String>,
@@ -77,6 +79,8 @@ impl FeatureSettings {
 pub struct Transfer {
     pub operation_id: String,
     pub device_id: String,
+    pub device_name: Option<String>,
+    pub updated_at_ms: Option<u64>,
     pub direction: String,
     pub status: String,
     pub progress: u8,
@@ -96,6 +100,11 @@ impl Transfer {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned(),
+            device_name: params
+                .get("deviceName")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            updated_at_ms: params.get("updatedAtMs").and_then(Value::as_u64),
             direction: params
                 .get("direction")
                 .and_then(Value::as_str)
@@ -152,6 +161,26 @@ impl Transfer {
             other => other,
         }
     }
+}
+
+pub fn format_transfer_date(milliseconds: u64) -> Option<String> {
+    let seconds = libc::time_t::try_from(milliseconds / 1000).ok()?;
+    let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // localtime_r writes the result into this thread's buffer on success.
+    let local = unsafe {
+        if libc::localtime_r(&seconds, local.as_mut_ptr()).is_null() {
+            return None;
+        }
+        local.assume_init()
+    };
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        local.tm_year + 1900,
+        local.tm_mon + 1,
+        local.tm_mday,
+        local.tm_hour,
+        local.tm_min
+    ))
 }
 
 pub fn format_size(bytes: u64) -> String {

@@ -1,4 +1,6 @@
 //! Linux continuity-runtime JSON-RPC host for HyperConnect AI (小米互传).
+mod transfer_history;
+
 use mi_continuity_linux::{
     account,
     handshake::{self, SessionConfig, SyncEvent},
@@ -57,6 +59,8 @@ struct CachedEndpoint {
 #[derive(Clone, Serialize, Deserialize)]
 struct RuntimeSettings {
     #[serde(default)]
+    device_name: Option<String>,
+    #[serde(default)]
     download_dir: Option<PathBuf>,
     #[serde(default = "default_true")]
     clipboard_enabled: bool,
@@ -65,6 +69,7 @@ struct RuntimeSettings {
 impl Default for RuntimeSettings {
     fn default() -> Self {
         Self {
+            device_name: None,
             download_dir: None,
             clipboard_enabled: true,
         }
@@ -175,6 +180,7 @@ fn fallback_endpoints_from_cache(
 }
 
 struct RuntimeState {
+    device_name: Option<String>,
     data_dir: PathBuf,
     download_dir: PathBuf,
     privacy_agreed: bool,
@@ -195,17 +201,22 @@ struct RuntimeState {
     devices: HashMap<SocketAddr, DeviceEntry>,
     selected_device_id: Option<String>,
     active_transfer: Option<ActiveTransfer>,
+    transfer_history: transfer_history::History,
     force_mdns_refresh: bool,
     seq: u64,
 }
 
 impl RuntimeState {
-    fn persist_settings(&self) {
-        let settings = RuntimeSettings {
+    fn settings(&self) -> RuntimeSettings {
+        RuntimeSettings {
+            device_name: self.device_name.clone(),
             download_dir: Some(self.download_dir.clone()),
             clipboard_enabled: self.clipboard_enabled,
-        };
-        if let Ok(bytes) = serde_json::to_vec_pretty(&settings) {
+        }
+    }
+
+    fn persist_settings(&self) {
+        if let Ok(bytes) = serde_json::to_vec_pretty(&self.settings()) {
             let _ = private::save(&settings_path(&self.data_dir), &bytes);
         }
     }
@@ -351,12 +362,29 @@ fn enroll_account_background(state: Arc<Mutex<RuntimeState>>) {
     };
     std::thread::spawn(move || {
         let session_path = dir.join("session.json");
+        let requested_type = mi_continuity_linux::networking::device_type();
+        let matching_device_cert =
+            account::device_certificate_matches(&dir, &user_id, requested_type);
         let cached_ok = account::read_session(&session_path)
             .ok()
             .filter(|s| s.user_id == user_id);
-        let session = if let Some(s) = cached_ok
-            .filter(|_| dir.join("lv2-cert.pem").exists() && dir.join("device-cert.pem").exists())
-        {
+        // Switching back to the compatibility profile only needs a new device
+        // certificate when the account session and its certificate still work.
+        let session = if let Some(s) = cached_ok.filter(|s| {
+            if !dir.join("lv2-cert.pem").exists() {
+                return false;
+            }
+            if matching_device_cert {
+                return true;
+            }
+            if let Err(err) = account::device_certificate(s, &dir) {
+                eprintln!(
+                    "[Continuity] Device certificate renewal with cached session failed: {err:#}"
+                );
+                return false;
+            }
+            true
+        }) {
             s
         } else {
             match account::login_with_passtoken(&user_id, c_user_id.as_deref(), &pass_token) {
@@ -406,7 +434,7 @@ fn device_type_str(t: u64) -> &'static str {
     match t {
         1 => "phone",
         2 | 3 => "pad",
-        5 | 14 => "pc",
+        4 | 5 | 14 | 21 => "pc",
         _ => "phone",
     }
 }
@@ -415,43 +443,37 @@ fn emit_transfer_update(
     state: &Arc<Mutex<RuntimeState>>,
     tx: &mpsc::Sender<Vec<u8>>,
     u: TransferUpdate,
+    fallback_device_name: Option<&str>,
 ) {
-    if let Ok(mut g) = state.lock() {
-        let terminal = matches!(
-            u.status.as_str(),
-            "completed" | "failed" | "cancelled" | "rejected"
-        );
-        if terminal {
-            g.active_transfer = None;
-        } else {
-            g.active_transfer = Some(ActiveTransfer {
-                operation_id: u.operation_id.clone(),
-                device_id: u.device_id.clone(),
-                status: u.status.clone(),
-                progress: u.progress,
-                running: true,
-            });
-        }
-    }
-    let mut payload = json!({
-        "operationId": u.operation_id,
-        "deviceId": u.device_id,
-        "direction": u.direction,
-        "status": u.status,
-        "progress": u.progress,
-        "currentSize": u.current_size,
-        "totalSize": u.total_size,
-        "fileCount": u.file_count,
+    let Ok(mut g) = state.lock() else { return };
+    let device_name = g
+        .devices
+        .values()
+        .find(|device| device.id == u.device_id)
+        .map(|device| device.name.clone())
+        .or_else(|| fallback_device_name.map(str::to_owned));
+    let active = (!u.terminal()).then(|| ActiveTransfer {
+        operation_id: u.operation_id.clone(),
+        device_id: u.device_id.clone(),
+        status: u.status.clone(),
+        progress: u.progress,
+        running: true,
     });
-    if let Some(name) = u.file_name {
-        payload["fileName"] = json!(name);
+    let data_dir = g.data_dir.clone();
+    let Some((record, revision)) = g.transfer_history.update(u, device_name, &data_dir) else {
+        return;
+    };
+    let operation_id = record.transfer.operation_id.clone();
+    let mut payload = json!(record);
+    payload["revision"] = json!(revision);
+    if active.is_some()
+        || g.active_transfer
+            .as_ref()
+            .is_some_and(|t| t.operation_id == operation_id)
+    {
+        g.active_transfer = active;
     }
-    if let Some(sp) = u.save_path {
-        payload["savePath"] = json!(sp);
-    }
-    if let Some(err) = u.error {
-        payload["error"] = json!(err);
-    }
+    // Queue progress in the same order as the updates to the history.
     emit_event(tx, "interconnect.transferProgress", payload);
 }
 
@@ -484,6 +506,7 @@ fn start_supervisor(
                 receive_dir,
                 mitalk_id,
                 clipboard_enabled,
+                device_name,
                 cached_snapshot,
                 manual_ips,
             ) = {
@@ -502,13 +525,15 @@ fn start_supervisor(
                     g.download_dir.clone(),
                     g.mitalk_id.clone(),
                     g.clipboard_enabled,
+                    g.device_name.clone(),
                     g.cached_endpoints.clone(),
                     g.manual_probe_ips.clone(),
                 )
             };
 
             if republish {
-                for (_, s) in sessions.drain() {
+                // Keep each slot until its old session finishes cleaning up.
+                for s in sessions.values() {
                     s.stop.store(true, Ordering::Relaxed);
                 }
             }
@@ -612,6 +637,7 @@ fn start_supervisor(
                     let st = state.clone();
                     let tx_c = tx.clone();
                     let cfg = SessionConfig {
+                        device_name: device_name.clone(),
                         data_dir: data_dir.clone(),
                         receive_dir: receive_dir.clone(),
                         session: session.clone(),
@@ -737,6 +763,7 @@ fn start_supervisor(
                                                 save_path: Some(recv_dir_str.clone()),
                                                 error: None,
                                             },
+                                            Some(&fm),
                                         );
                                     }
                                     SyncEvent::IncomingProgress {
@@ -779,6 +806,7 @@ fn start_supervisor(
                                                 save_path: Some(recv_dir_str.clone()),
                                                 error: None,
                                             },
+                                            Some(&fm),
                                         );
                                     }
                                     SyncEvent::IncomingCompleted {
@@ -814,6 +842,7 @@ fn start_supervisor(
                                                 save_path: Some(recv_dir_str.clone()),
                                                 error: None,
                                             },
+                                            Some(&fm),
                                         );
                                     }
                                     SyncEvent::IncomingFailed {
@@ -849,6 +878,7 @@ fn start_supervisor(
                                                 save_path: None,
                                                 error: Some(error),
                                             },
+                                            Some(&fm),
                                         );
                                     }
                                     SyncEvent::ClipboardSent(n) => {
@@ -863,6 +893,27 @@ fn start_supervisor(
                                     _ => {}
                                 }
                             });
+                            let unfinished = incoming_meta.into_inner().unwrap_or_default();
+                            if !unfinished.is_empty() {
+                                let device_id = st.lock().ok()
+                                    .and_then(|g| g.devices.get(&addr).map(|device| device.id.clone()))
+                                    .unwrap_or_else(|| addr.to_string());
+                                for (operation_id, (file_name, file_count, total_size)) in unfinished {
+                                    emit_transfer_update(&st, &tx_c, TransferUpdate {
+                                        operation_id,
+                                        device_id: device_id.clone(),
+                                        direction: "receive".into(),
+                                        status: "failed".into(),
+                                        progress: 0,
+                                        current_size: 0,
+                                        total_size,
+                                        file_name: Some(file_name),
+                                        file_count,
+                                        save_path: None,
+                                        error: Some("连接已结束，接收中断".into()),
+                                    }, Some(&fm));
+                                }
+                            }
                             share_queue::set_connected(addr, false);
                             let removed_dev =
                                 st.lock().ok().and_then(|mut g| g.devices.remove(&addr));
@@ -944,6 +995,7 @@ fn handle_rpc(
                 "interconnect.sendFileTransfer",
                 "interconnect.cancelFileTransfer",
                 "interconnect.getFileTransferStatus",
+                "interconnect.getTransferHistory",
                 "interconnect.getFeatureSettings",
                 "interconnect.setFeatureSetting",
                 "interconnect.getNetworkStatus",
@@ -1118,15 +1170,17 @@ fn handle_rpc(
             Ok(json!({ "accepted": true }))
         }
         "interconnect.getFeatureSettings" => {
-            let (dir, clipboard_enabled) = {
+            let (dir, clipboard_enabled, device_name) = {
                 let g = state.lock().unwrap();
                 (
                     g.download_dir.to_string_lossy().into_owned(),
                     g.clipboard_enabled,
+                    g.device_name.clone(),
                 )
             };
             Ok(json!({
                 "settings": {
+                    "deviceName": device_name,
                     "fileTransferEnabled": true,
                     "fileTransferSaveDirectory": dir,
                     "downloadPath": dir,
@@ -1139,6 +1193,35 @@ fn handle_rpc(
         }
         "interconnect.setFeatureSetting" => {
             let key = params.get("key").and_then(Value::as_str).unwrap_or("");
+            if key == "deviceName" {
+                let name = params
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .ok_or((-32602, "请输入设备名称".to_owned()))?
+                    .trim();
+                if name.chars().count() > 48 || name.chars().any(char::is_control) {
+                    return Err((
+                        -32602,
+                        "设备名称最多 48 个字符，不能包含控制字符".to_owned(),
+                    ));
+                }
+                let name = (!name.is_empty()).then(|| name.to_owned());
+                let mut g = state.lock().unwrap();
+                if g.device_name != name {
+                    if g.active_transfer.is_some() {
+                        return Err((-32000, "请等文件传输结束后再更改设备名称".to_owned()));
+                    }
+                    let mut settings = g.settings();
+                    settings.device_name = name.clone();
+                    serde_json::to_vec_pretty(&settings)
+                        .map_err(anyhow::Error::from)
+                        .and_then(|bytes| private::save(&settings_path(&g.data_dir), &bytes))
+                        .map_err(|err| (-32000, format!("无法保存设备名称：{err}")))?;
+                    g.device_name = name.clone();
+                    g.republish_sessions = true;
+                }
+                return Ok(json!({ "accepted": true, "deviceName": name }));
+            }
             if key == "fileTransferSaveDirectory" || key == "downloadPath" {
                 if let Some(val) = params.get("value").and_then(Value::as_str) {
                     let p = PathBuf::from(val.trim());
@@ -1211,6 +1294,7 @@ fn handle_rpc(
                 "fixedItems": []
             }))
         }
+        "interconnect.getTransferHistory" => Ok(state.lock().unwrap().transfer_history.snapshot()),
         "interconnect.getFileTransferStatus" => {
             let g = state.lock().unwrap();
             if let Some(t) = g.active_transfer.as_ref() {
@@ -1245,13 +1329,13 @@ fn handle_rpc(
             if paths.is_empty() {
                 return Err((-32602, "filePaths must not be empty".to_owned()));
             }
-            let (target_addr, op_id) = {
+            let (target_addr, device_name, op_id) = {
                 let mut g = state.lock().unwrap();
-                let addr = g
+                let (addr, device_name) = g
                     .devices
                     .values()
                     .find(|d| d.id == device_id && d.online && d.can_share)
-                    .map(|d| d.addr)
+                    .map(|d| (d.addr, d.name.clone()))
                     .ok_or((
                         -32000,
                         "Target device is not online or connected".to_owned(),
@@ -1261,12 +1345,12 @@ fn handle_rpc(
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis();
-                (addr, format!("ft-linux-{ts}-{}", g.seq))
+                (addr, device_name, format!("ft-linux-{ts}-{}", g.seq))
             };
             let st_c = state.clone();
             let tx_c = tx.clone();
             let sink: ProgressSink = Arc::new(move |upd| {
-                emit_transfer_update(&st_c, &tx_c, upd);
+                emit_transfer_update(&st_c, &tx_c, upd, Some(&device_name));
             });
             share_queue::enqueue(
                 op_id.clone(),
@@ -1514,6 +1598,8 @@ fn main() {
     let cached_endpoints = load_cached_endpoints(&ddir);
     let mitalk_id = load_mitalk_id(&ddir);
     let state = Arc::new(Mutex::new(RuntimeState {
+        device_name: settings.device_name,
+        transfer_history: transfer_history::History::load(&ddir),
         data_dir: ddir,
         download_dir: dl_dir,
         privacy_agreed: true,
@@ -1639,6 +1725,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let settings = RuntimeSettings {
+            device_name: Some("我的笔记本".into()),
             download_dir: Some(PathBuf::from("/tmp/hc-received")),
             clipboard_enabled: false,
         };
@@ -1653,6 +1740,7 @@ mod tests {
             Some(Path::new("/tmp/hc-received"))
         );
         assert!(!loaded.clipboard_enabled);
+        assert_eq!(loaded.device_name.as_deref(), Some("我的笔记本"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1694,6 +1782,8 @@ mod tests {
             },
         );
         let state = RuntimeState {
+            device_name: None,
+            transfer_history: transfer_history::History::default(),
             data_dir: PathBuf::from("/tmp/hc-test-data"),
             download_dir: PathBuf::from("/tmp/hc-test-dl"),
             privacy_agreed: true,

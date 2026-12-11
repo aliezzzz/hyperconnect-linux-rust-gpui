@@ -12,7 +12,8 @@ use std::{
 
 pub type ProgressSink = Arc<dyn Fn(TransferUpdate) + Send + Sync>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TransferUpdate {
     pub operation_id: String,
     pub device_id: String,
@@ -27,6 +28,15 @@ pub struct TransferUpdate {
     pub error: Option<String>,
 }
 
+impl TransferUpdate {
+    pub fn terminal(&self) -> bool {
+        matches!(
+            self.status.as_str(),
+            "completed" | "failed" | "cancelled" | "rejected"
+        )
+    }
+}
+
 struct PendingJob {
     operation_id: String,
     device_id: String,
@@ -34,6 +44,28 @@ struct PendingJob {
     paths: Vec<PathBuf>,
     cancel_flag: Arc<AtomicBool>,
     sink: ProgressSink,
+}
+
+impl PendingJob {
+    fn finish(self, status: &str, error: Option<String>) {
+        (self.sink)(TransferUpdate {
+            operation_id: self.operation_id,
+            device_id: self.device_id,
+            direction: "send".into(),
+            status: status.into(),
+            progress: 0,
+            current_size: 0,
+            total_size: 0,
+            file_name: self
+                .paths
+                .first()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy().into_owned()),
+            file_count: self.paths.len(),
+            save_path: None,
+            error,
+        });
+    }
 }
 
 struct QueueState {
@@ -92,45 +124,46 @@ pub fn enqueue(
 }
 
 pub fn cancel(operation_id: &str) -> bool {
-    if let Ok(mut guard) = state().lock() {
-        if let Some(flag) = guard.cancels.get(operation_id) {
-            flag.store(true, Ordering::Relaxed);
-            guard.jobs.retain(|j| j.operation_id != operation_id);
-            return true;
+    let queued = {
+        let Ok(mut guard) = state().lock() else {
+            return false;
+        };
+        let Some(flag) = guard.cancels.get(operation_id) else {
+            return false;
+        };
+        flag.store(true, Ordering::Relaxed);
+        let queued = guard
+            .jobs
+            .iter()
+            .position(|job| job.operation_id == operation_id)
+            .and_then(|index| guard.jobs.remove(index));
+        if queued.is_some() {
+            guard.cancels.remove(operation_id);
         }
+        queued
+    };
+    if let Some(job) = queued {
+        job.finish("cancelled", None);
     }
-    false
+    true
 }
 
 pub fn fail_pending(target: SocketAddr, reason: &str) {
+    let mut failed = Vec::new();
     if let Ok(mut guard) = state().lock() {
         let mut remaining = VecDeque::new();
         while let Some(job) = guard.jobs.pop_front() {
             if job.target == target {
                 guard.cancels.remove(&job.operation_id);
-                (job.sink)(TransferUpdate {
-                    operation_id: job.operation_id,
-                    device_id: job.device_id,
-                    direction: "send".into(),
-                    status: "failed".into(),
-                    progress: 0,
-                    current_size: 0,
-                    total_size: 0,
-                    file_name: job
-                        .paths
-                        .first()
-                        .and_then(|p| p.file_name())
-                        .and_then(|s| s.to_str())
-                        .map(str::to_owned),
-                    file_count: job.paths.len(),
-                    save_path: None,
-                    error: Some(reason.to_owned()),
-                });
+                failed.push(job);
             } else {
                 remaining.push_back(job);
             }
         }
         guard.jobs = remaining;
+    }
+    for job in failed {
+        job.finish("failed", Some(reason.to_owned()));
     }
 }
 
@@ -159,23 +192,37 @@ impl Request {
             return Ok(None);
         };
         if job.cancel_flag.load(Ordering::Relaxed) {
+            if let Ok(mut guard) = state().lock() {
+                guard.cancels.remove(&job.operation_id);
+            }
+            job.finish("cancelled", None);
             return Ok(None);
         }
+        let first_name = job
+            .paths
+            .first()
+            .and_then(|path| path.file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+        let file_count = job.paths.len();
         let offer = match crate::file_offer::Offer::open_for_share(job.paths) {
             Ok(o) => Arc::new(o),
             Err(err) => {
+                if let Ok(mut guard) = state().lock() {
+                    guard.cancels.remove(&job.operation_id);
+                }
+                let cancelled = job.cancel_flag.load(Ordering::Relaxed);
                 (job.sink)(TransferUpdate {
                     operation_id: job.operation_id,
                     device_id: job.device_id,
                     direction: "send".into(),
-                    status: "failed".into(),
+                    status: if cancelled { "cancelled" } else { "failed" }.into(),
                     progress: 0,
                     current_size: 0,
                     total_size: 0,
-                    file_name: None,
-                    file_count: 0,
+                    file_name: first_name,
+                    file_count,
                     save_path: None,
-                    error: Some(format!("{err:#}")),
+                    error: (!cancelled).then(|| format!("{err:#}")),
                 });
                 return Err(err);
             }
@@ -191,6 +238,9 @@ impl Request {
             last_progress: Instant::now() - std::time::Duration::from_secs(1),
             sent: 0,
         };
+        if req.is_cancelled() {
+            return Ok(None);
+        }
         req.status("pending", 0)?;
         Ok(Some(req))
     }
@@ -314,5 +364,12 @@ impl Request {
             error: None,
         });
         Ok(())
+    }
+}
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        // A disconnected session can drop its sender before it reports a result.
+        let _ = self.fail("连接已结束，发送中断");
     }
 }

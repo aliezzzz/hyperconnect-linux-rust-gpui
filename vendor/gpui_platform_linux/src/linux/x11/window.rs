@@ -18,7 +18,7 @@ use x11rb::{
     connection::Connection,
     cookie::{Cookie, VoidCookie},
     errors::ConnectionError,
-    properties::{WmHints, WmSizeHints},
+    properties::{AspectRatio, WmHints, WmSizeHints},
     protocol::{
         sync,
         xinput::{self, ConnectionExt as _},
@@ -792,6 +792,10 @@ impl X11WindowState {
             if let Some(size) = params.window_min_size {
                 size_hints.min_size =
                     Some((f32::from(size.width) as i32, f32::from(size.height) as i32));
+            }
+            if let Some((width, height)) = params.window_aspect_ratio {
+                let ratio = AspectRatio::new(i32::from(width), i32::from(height));
+                size_hints.aspect = Some((ratio, ratio));
             }
             size_hints.max_size = Some((max_texture_size as i32, max_texture_size as i32));
             check_reply(

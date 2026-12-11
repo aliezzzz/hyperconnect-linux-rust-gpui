@@ -2899,6 +2899,9 @@ pub struct WindowOptions {
     /// Window minimum size
     pub window_min_size: Option<Size<Pixels>>,
 
+    /// Fixed width:height ratio for ordinary floating windows on X11 and Wayland.
+    pub window_aspect_ratio: Option<(u16, u16)>,
+
     /// Whether to use client or server-side decorations on X11 and Wayland.
     /// The platform may ignore requests it cannot satisfy.
     pub window_decorations: Option<WindowDecorations>,
@@ -2974,6 +2977,8 @@ pub struct WindowParams {
 
     pub window_min_size: Option<Size<Pixels>>,
 
+    pub window_aspect_ratio: Option<(u16, u16)>,
+
     #[cfg(target_os = "macos")]
     pub tabbing_identifier: Option<String>,
 
@@ -3041,6 +3046,7 @@ impl Default for WindowOptions {
             icon: None,
             app_id: None,
             window_min_size: None,
+            window_aspect_ratio: None,
             window_decorations: None,
             tabbing_identifier: None,
             use_display_p3: false,

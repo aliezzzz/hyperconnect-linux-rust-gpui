@@ -1948,6 +1948,7 @@ impl Window {
             window_background,
             app_id,
             window_min_size,
+            window_aspect_ratio,
             window_decorations,
             #[cfg_attr(
                 not(any(target_os = "linux", target_os = "freebsd")),
@@ -1997,6 +1998,7 @@ impl Window {
                 show,
                 display_id,
                 window_min_size,
+                window_aspect_ratio: window_aspect_ratio.filter(|&(w, h)| w > 0 && h > 0),
                 app_id: app_id.clone(),
                 icon,
                 #[cfg(target_os = "macos")]

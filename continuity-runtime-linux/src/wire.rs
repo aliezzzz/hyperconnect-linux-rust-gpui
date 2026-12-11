@@ -85,20 +85,31 @@ pub(crate) fn bytes_field(input: &[u8], id: u32) -> Option<&[u8]> {
         })
 }
 pub fn sync_request(device_id: u32, connection: u32, now_ms: u64) -> Vec<u8> {
-    sync_request_with_auth(device_id, connection, now_ms, None)
+    sync_request_with_auth(device_id, connection, now_ms, None, None)
 }
 pub(crate) fn sync_request_with_auth(
     device_id: u32,
     connection: u32,
     now_ms: u64,
     auth: Option<&[u8]>,
+    device_name: Option<&str>,
 ) -> Vec<u8> {
     let mut info = message(2, format!("{device_id:08X}").as_bytes());
     info.extend(integer(3, 1));
     info.extend(message(4, &device_id.to_be_bytes()));
-    info.extend(integer(5, 14));
-    info.extend(message(6, crate::networking::DEVICE_NAME.as_bytes()));
-    info.extend(message(11, b"macOS standalone"));
+    info.extend(integer(5, crate::networking::device_type()));
+    let alias = crate::networking::device_alias();
+    info.extend(message(
+        6,
+        device_name
+            .or(alias.as_deref())
+            .unwrap_or(crate::networking::DEVICE_NAME)
+            .as_bytes(),
+    ));
+    info.extend(message(
+        11,
+        crate::networking::platform_identity().as_bytes(),
+    ));
     info.extend(message(12, &integer(1, 1)));
     let mut request = integer(1, now_ms);
     request.extend(message(2, &info));

@@ -1,6 +1,8 @@
 mod credentials;
+mod icons;
 mod login;
 mod model;
+mod name_input;
 mod rpc;
 
 use std::{
@@ -13,28 +15,37 @@ use std::{
 
 use gpui::{
     AnyElement, App, Bounds, Context, Decorations, Div, ExternalPaths, IntoElement, MouseButton,
-    ParentElement, PathPromptOptions, Render, SharedString, Stateful, StatefulInteractiveElement,
-    Styled, SystemNotification, Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb,
-    size,
+    ParentElement, PathPromptOptions, Render, ResizeEdge, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, SystemNotification, Window, WindowBounds, WindowOptions,
+    div, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
-use model::{AccountStatus, Device, FeatureSettings, Transfer, format_size};
+use icons::icon;
+use model::{AccountStatus, Device, FeatureSettings, Transfer, format_size, format_transfer_date};
 use rpc::RpcClient;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-const APP_BG: u32 = 0x0f1115;
-const SIDEBAR_BG: u32 = 0x151a23;
-const CARD_BG: u32 = 0x1a202c;
-const CARD_ALT: u32 = 0x202838;
-const BORDER: u32 = 0x2b3445;
-const TEXT: u32 = 0xe8ebf2;
-const MUTED: u32 = 0x95a0b3;
-const ACCENT: u32 = 0x4c8dff;
-const ACCENT_DIM: u32 = 0x1e3357;
-const GREEN: u32 = 0x3fb950;
-const RED: u32 = 0xf85149;
-const AMBER: u32 = 0xd29922;
+const CARD_BG: u32 = 0xffffff;
+const CARD_ALT: u32 = 0xeef3f8;
+const BORDER: u32 = 0xdde4eb;
+const TEXT: u32 = 0x172333;
+const MUTED: u32 = 0x526274;
+const ACCENT: u32 = 0x245de0;
+const ACCENT_DIM: u32 = 0xe8f0ff;
+const GREEN: u32 = 0x08764c;
+const RED: u32 = 0xb4232d;
+const AMBER: u32 = 0x855600;
+const PORTRAIT_RATIO: (u16, u16) = (1, 2);
+const PORTRAIT_DEFAULT_UNITS: f32 = 385.0;
+const PORTRAIT_MIN_UNITS: f32 = 300.0;
+
+fn portrait_size(units: f32) -> gpui::Size<gpui::Pixels> {
+    size(
+        px(units * f32::from(PORTRAIT_RATIO.0)),
+        px(units * f32::from(PORTRAIT_RATIO.1)),
+    )
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -63,7 +74,10 @@ struct Root {
     devices: Vec<Device>,
     selected_device: Option<String>,
     transfers: Vec<Transfer>,
+    transfer_revision: u64,
     settings: FeatureSettings,
+    name_input: Option<gpui::Entity<name_input::NameInput>>,
+    saving_name: bool,
     login_busy: bool,
     toast: Option<String>,
 }
@@ -77,6 +91,7 @@ impl Root {
         let account = fetch_account(&client);
         let devices = fetch_devices(&client);
         let settings = fetch_settings(&client);
+        let (transfers, transfer_revision) = fetch_transfer_history(&client);
         let selected_device = devices.first().map(|device| device.id.clone());
         let root = Self {
             client,
@@ -85,8 +100,11 @@ impl Root {
             account,
             devices,
             selected_device,
-            transfers: Vec::new(),
+            transfers,
+            transfer_revision,
             settings,
+            name_input: None,
+            saving_name: false,
             login_busy: false,
             toast: None,
         };
@@ -187,6 +205,13 @@ impl Root {
             }
             "interconnect.transferProgress" => {
                 if let Some(update) = Transfer::from_event(&params) {
+                    // Events queued before the startup snapshot are already reflected in it.
+                    if let Some(revision) = params.get("revision").and_then(Value::as_u64) {
+                        if revision <= self.transfer_revision {
+                            return;
+                        }
+                        self.transfer_revision = revision;
+                    }
                     let terminal = update.terminal();
                     let status = update.status.clone();
                     let file_name = update
@@ -195,15 +220,9 @@ impl Root {
                         .unwrap_or_else(|| "文件".to_owned());
                     let error = update.error.clone();
                     let operation_id = update.operation_id.clone();
-                    if let Some(existing) = self
-                        .transfers
-                        .iter_mut()
-                        .find(|transfer| transfer.operation_id == update.operation_id)
-                    {
-                        *existing = update;
-                    } else {
-                        self.transfers.push(update);
-                    }
+                    self.transfers
+                        .retain(|transfer| transfer.operation_id != operation_id);
+                    self.transfers.push(update);
                     if self.transfers.len() > 80 {
                         self.transfers.drain(0..self.transfers.len() - 80);
                     }
@@ -275,6 +294,8 @@ impl Root {
                             .clone()
                             .or(this.account.display_name.clone());
                         this.devices = fetch_devices(&this.client);
+                        (this.transfers, this.transfer_revision) =
+                            fetch_transfer_history(&this.client);
                         this.selected_device = this.devices.first().map(|device| device.id.clone());
                         this.page = Page::Devices;
                         this.toast = Some("登录成功，正在同步设备…".to_owned());
@@ -452,94 +473,158 @@ impl Root {
     fn render_root(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let client_decorations = matches!(window.window_decorations(), Decorations::Client { .. });
         div()
+            .relative()
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(APP_BG))
+            .bg(gpui::linear_gradient(
+                155.0,
+                gpui::linear_color_stop(gpui::rgba(0xe9eff7f7), 0.0),
+                gpui::linear_color_stop(gpui::rgba(0xf7f9fcfa), 1.0),
+            ))
             .text_color(rgb(TEXT))
-            .when(client_decorations, |this| {
-                this.child(self.titlebar(window, cx))
-            })
+            .when(client_decorations, |this| this.child(self.titlebar(cx)))
+            .child(self.account_header(cx))
             .child(
                 div()
+                    .id(("page-content", self.page as usize))
                     .flex()
+                    .flex_col()
                     .flex_1()
-                    .overflow_hidden()
-                    .child(self.sidebar(cx))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .h_full()
-                            .overflow_hidden()
-                            .child(self.content(cx))
-                            .when_some(self.toast.clone(), |this, toast| {
-                                this.child(
-                                    div()
-                                        .mx_4()
-                                        .mb_4()
-                                        .px_4()
-                                        .py_3()
-                                        .rounded_md()
-                                        .bg(rgb(CARD_ALT))
-                                        .border_1()
-                                        .border_color(rgb(BORDER))
-                                        .text_sm()
-                                        .child(toast),
-                                )
-                            }),
+                    .min_h_0()
+                    .overflow_x_hidden()
+                    .overflow_y_scroll()
+                    .child(div().flex_shrink_0().w_full().child(self.content(cx))),
+            )
+            .when_some(self.toast.clone(), |this, toast| {
+                this.child(
+                    div()
+                        .mx_4()
+                        .mb_2()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .bg(rgb(CARD_ALT))
+                        .text_sm()
+                        .child(toast),
+                )
+            })
+            .child(self.bottom_nav(cx))
+            .when(
+                client_decorations && !window.is_maximized() && !window.is_fullscreen(),
+                |this| this.child(self.resize_handles(cx)),
+            )
+    }
+
+    fn resize_handles(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .id("resize-top-left")
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .w(px(10.0))
+                    .h(px(10.0))
+                    .occlude()
+                    .cursor_nwse_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, window, _| {
+                            window.start_window_resize(ResizeEdge::TopLeft)
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("resize-top-right")
+                    .absolute()
+                    .top(px(0.0))
+                    .right(px(0.0))
+                    .w(px(10.0))
+                    .h(px(10.0))
+                    .occlude()
+                    .cursor_nesw_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, window, _| {
+                            window.start_window_resize(ResizeEdge::TopRight)
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("resize-bottom-left")
+                    .absolute()
+                    .bottom(px(0.0))
+                    .left(px(0.0))
+                    .w(px(10.0))
+                    .h(px(10.0))
+                    .occlude()
+                    .cursor_nesw_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, window, _| {
+                            window.start_window_resize(ResizeEdge::BottomLeft)
+                        }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("resize-bottom-right")
+                    .absolute()
+                    .bottom(px(0.0))
+                    .right(px(0.0))
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .occlude()
+                    .cursor_nwse_resize()
+                    .flex()
+                    .items_end()
+                    .justify_end()
+                    .pr_1()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("◢")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|_, _, window, _| {
+                            window.start_window_resize(ResizeEdge::BottomRight)
+                        }),
                     ),
             )
     }
 
-    fn titlebar(&self, window: &Window, cx: &mut Context<Self>) -> Div {
-        let maximize_label = if window.is_maximized() { "❐" } else { "□" };
+    fn titlebar(&self, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
             .items_center()
-            .h(px(36.0))
+            .h(px(34.0))
             .flex_shrink_0()
-            .bg(rgb(SIDEBAR_BG))
-            .border_b_1()
-            .border_color(rgb(BORDER))
+            .bg(gpui::rgba(0xffffffaa))
+            .pr_2()
+            .gap_2()
+            .child(div().flex().items_center().flex_1().h_full().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, window, _| window.start_window_move()),
+            ))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .flex_1()
-                    .h_full()
-                    .pl_3()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|_, _, window, _| window.start_window_move()),
-                    )
-                    .child(div().w(px(9.0)).h(px(9.0)).rounded_full().bg(rgb(ACCENT)))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .child("HyperConnect"),
-                    ),
+                window_button("window-minimize", "minus.svg").on_click(cx.listener(
+                    |_, _, window, _| {
+                        window.minimize_window();
+                        window.refresh();
+                    },
+                )),
             )
             .child(
-                window_button("window-minimize", "−")
-                    .on_click(cx.listener(|_, _, window, _| window.minimize_window())),
-            )
-            .child(
-                window_button("window-maximize", maximize_label)
-                    .on_click(cx.listener(|_, _, window, _| window.zoom_window())),
-            )
-            .child(
-                window_button("window-close", "✕")
-                    .bg(rgb(0x3a1f24))
-                    .hover(|style| style.bg(rgb(RED)))
+                window_button("window-close", "close.svg")
                     .on_click(cx.listener(|_, _, window, _| window.remove_window())),
             )
     }
 
-    fn sidebar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn account_header(&self, cx: &mut Context<Self>) -> Div {
         let account_label = self
             .account
             .display_name
@@ -548,25 +633,25 @@ impl Root {
             .unwrap_or_else(|| "未登录".to_owned());
         let logged_in = self.account.logged_in;
         div()
-            .w(px(208.0))
-            .h_full()
             .flex()
-            .flex_col()
-            .gap_1()
-            .p_3()
-            .bg(rgb(SIDEBAR_BG))
-            .border_r_1()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px(px(18.0))
+            .h(px(58.0))
+            .bg(gpui::rgba(0xffffffaa))
+            .border_b_1()
             .border_color(rgb(BORDER))
             .child(
                 div()
-                    .px_2()
-                    .py_3()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .flex_shrink_0()
                     .child(
                         div()
-                            .text_lg()
+                            .text_size(px(19.0))
+                            .line_height(px(24.0))
                             .font_weight(gpui::FontWeight::BOLD)
                             .child("HyperConnect"),
                     )
@@ -577,68 +662,90 @@ impl Root {
                             .child("Linux Continuity"),
                     ),
             )
-            .child(self.nav_item(Page::Devices, "设备", cx))
-            .child(self.nav_item(Page::Transfers, "传输记录", cx))
-            .child(self.nav_item(Page::Clipboard, "剪贴板", cx))
-            .child(self.nav_item(Page::Settings, "设置", cx))
-            .child(div().flex_1())
             .child(
                 div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(rgb(CARD_BG))
+                    .id("account-action")
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(rgb(CARD_ALT)))
+                    .min_w_0()
+                    .rounded_full()
                     .border_1()
                     .border_color(rgb(BORDER))
-                    .flex()
-                    .flex_col()
-                    .gap_2()
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .child(account_label),
+                            .rounded_full()
+                            .bg(rgb(ACCENT_DIM))
+                            .p(px(2.0))
+                            .child(icon("account.svg", 12.0, ACCENT)),
                     )
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(if logged_in {
-                        "已同步小米账号"
+                    .child(div().min_w_0().truncate().child(if logged_in {
+                        format!("{account_label} · 已登录")
                     } else {
-                        "登录后可发现同账号设备"
+                        "登录小米账号".to_owned()
                     }))
-                    .child(
-                        button(
-                            "account-action",
-                            if logged_in { "退出登录" } else { "登录" },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.account.logged_in {
-                                this.logout(cx);
-                            } else {
-                                this.start_login(cx);
-                            }
-                        })),
-                    ),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.account.logged_in {
+                            this.page = Page::Settings;
+                            cx.notify();
+                        } else {
+                            this.start_login(cx);
+                        }
+                    })),
             )
     }
 
-    fn nav_item(&self, page: Page, label: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn bottom_nav(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_shrink_0()
+            .px_3()
+            .bg(gpui::rgba(0xffffffbb))
+            .border_t_1()
+            .border_color(rgb(BORDER))
+            .child(self.nav_item(Page::Devices, "设备", "phone.svg", cx))
+            .child(self.nav_item(Page::Transfers, "记录", "history.svg", cx))
+            .child(self.nav_item(Page::Clipboard, "剪贴板", "clipboard.svg", cx))
+            .child(self.nav_item(Page::Settings, "设置", "settings.svg", cx))
+    }
+
+    fn nav_item(
+        &self,
+        page: Page,
+        label: &'static str,
+        glyph: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let active = self.page == page;
         div()
             .id(label)
-            .w_full()
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .bg(if active {
-                rgb(ACCENT_DIM)
-            } else {
-                rgb(SIDEBAR_BG)
-            })
-            .text_color(if active { rgb(TEXT) } else { rgb(MUTED) })
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .pb_2()
+            .text_xs()
+            .text_color(if active { rgb(ACCENT) } else { rgb(MUTED) })
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(CARD_BG)))
+            .hover(|style| style.bg(rgb(CARD_ALT)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.page = page;
                 cx.notify();
             }))
+            .child(
+                div()
+                    .w(px(60.0))
+                    .h(px(2.0))
+                    .rounded_full()
+                    .when(active, |this| this.bg(rgb(ACCENT))),
+            )
+            .child(icon(glyph, 20.0, if active { ACCENT } else { MUTED }))
             .child(label)
     }
 
@@ -658,13 +765,13 @@ impl Root {
         div()
             .flex()
             .flex_col()
-            .size_full()
+            .w_full()
             .items_center()
             .justify_center()
-            .p_8()
+            .p_4()
             .child(
                 card()
-                    .w(px(460.0))
+                    .w_full()
                     .flex()
                     .flex_col()
                     .gap_4()
@@ -688,6 +795,7 @@ impl Root {
                         .px_5()
                         .py_3()
                         .bg(rgb(ACCENT))
+                        .text_color(rgb(CARD_BG))
                         .on_click(cx.listener(|this, _, _, cx| this.start_login(cx)))
                         .when(self.login_busy, |this| this.opacity(0.6)),
                     )
@@ -715,6 +823,7 @@ impl Root {
         let selected_id = self
             .selected_device
             .clone()
+            .filter(|id| devices.iter().any(|device| &device.id == id))
             .or_else(|| devices.first().map(|device| device.id.clone()));
         let selected = selected_id
             .as_ref()
@@ -722,8 +831,11 @@ impl Root {
             .cloned();
 
         let mut device_cards = Vec::new();
-        for (index, device) in devices.iter().enumerate() {
-            let active = selected_id.as_deref() == Some(device.id.as_str());
+        for (index, device) in devices
+            .iter()
+            .enumerate()
+            .filter(|(_, device)| selected_id.as_deref() != Some(device.id.as_str()))
+        {
             let device_id = device.id.clone();
             let online = device.online;
             let name = device.name.clone();
@@ -738,8 +850,8 @@ impl Root {
                     .p_3()
                     .rounded_md()
                     .border_1()
-                    .border_color(if active { rgb(ACCENT) } else { rgb(BORDER) })
-                    .bg(if active { rgb(CARD_ALT) } else { rgb(CARD_BG) })
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(CARD_BG))
                     .cursor_pointer()
                     .hover(|style| style.bg(rgb(CARD_ALT)))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -762,11 +874,19 @@ impl Root {
                             .child(
                                 div()
                                     .text_sm()
+                                    .min_w_0()
+                                    .truncate()
+                                    .flex_1()
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .child(name),
                             )
-                            .child(div().flex_1())
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(status)),
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(status),
+                            ),
                     )
                     .child(
                         div()
@@ -785,13 +905,24 @@ impl Root {
             );
         }
 
-        let header = page_header("设备", "同一局域网内的同账号设备", cx).child(
-            button("refresh-devices", "刷新")
-                .on_click(cx.listener(|this, _, _, cx| this.refresh_devices(cx))),
-        );
-
-        let list =
-            if device_cards.is_empty() {
+        let cert_error = self.account.certs_error.clone();
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap_4()
+            .p_4()
+            .when_some(cert_error, |this, error| {
+                this.child(
+                    card()
+                        .text_sm()
+                        .text_color(rgb(RED))
+                        .child(format!("设备证书初始化失败：{error}")),
+                )
+            })
+            .child(if let Some(device) = selected {
+                self.device_detail(&device, cx)
+            } else {
                 card()
                     .flex()
                     .flex_col()
@@ -805,90 +936,190 @@ impl Root {
                         "请确认手机与电脑在同一局域网，并已在手机端开启小米互传 / 互联互通。",
                     ))
                     .child(
-                        button("refresh-empty", "重新扫描")
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh_devices(cx))),
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("可用设备会显示在这里。"),
                     )
                     .into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
+            })
+            .child(self.quick_actions(cx))
+            .when(!device_cards.is_empty(), |this| {
+                this.child(div().text_sm().text_color(rgb(MUTED)).child("其他设备"))
                     .children(device_cards)
-                    .into_any_element()
-            };
-
-        let cert_error = self.account.certs_error.clone();
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .child(header)
-            .when_some(cert_error, |this, error| {
-                this.child(
-                    div()
-                        .mx_6()
-                        .mt_4()
-                        .p_3()
-                        .rounded_md()
-                        .bg(rgb(CARD_ALT))
-                        .border_1()
-                        .border_color(rgb(RED))
-                        .text_sm()
-                        .text_color(rgb(RED))
-                        .child(format!("设备证书初始化失败：{error}")),
-                )
             })
             .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .gap_4()
-                    .p_6()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .id("device-list")
-                            .w(px(360.0))
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .overflow_scroll()
-                            .child(list),
-                    )
-                    .child(
-                        div()
-                            .id("device-detail")
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .gap_4()
-                            .overflow_scroll()
-                            .child(match selected {
-                                Some(device) => self.device_detail(&device, cx),
-                                None => card()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(rgb(MUTED))
-                                            .child("选择左侧设备查看详情"),
-                                    )
-                                    .into_any_element(),
-                            }),
-                    ),
+                div().flex().justify_end().child(
+                    button("refresh-devices", "扫描设备")
+                        .bg(rgb(0xe3ebf4))
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh_devices(cx))),
+                ),
             )
     }
 
     fn device_detail(&mut self, device: &Device, cx: &mut Context<Self>) -> AnyElement {
         let device_id = device.id.clone();
         let drop_device = device.id.clone();
-        let transfers: Vec<Transfer> = self
-            .transfers
-            .iter()
-            .filter(|transfer| transfer.device_id == device.id)
-            .take(6)
-            .cloned()
-            .collect();
+        let choose_device = device.id.clone();
+        let can_send = device.online && device.capabilities.file_transfer;
+        let subtitle = if device.same_account {
+            format!("{} · 同账号", device.kind_label())
+        } else {
+            format!("{} · {}", device.kind_label(), device.subtitle())
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                card()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .size(px(47.0))
+                                    .rounded_lg()
+                                    .bg(rgb(ACCENT_DIM))
+                                    .border_1()
+                                    .border_color(rgb(0xc7d8ec))
+                                    .child(icon("phone.svg", 30.0, 0x43617b)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(19.0))
+                                            .line_height(px(25.0))
+                                            .truncate()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .child(device.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .child(div().min_w_0().truncate().child(subtitle))
+                                            .child(div().flex_shrink_0().child(if device.online {
+                                                "· 在线"
+                                            } else {
+                                                "· 离线"
+                                            }))
+                                            .when(device.online, |this| {
+                                                this.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .size(px(6.0))
+                                                        .rounded_full()
+                                                        .bg(rgb(0x23b779)),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .when(can_send, |this| {
+                                this.child(
+                                    button("send-files", "发送")
+                                        .flex_shrink_0()
+                                        .bg(rgb(ACCENT))
+                                        .text_color(rgb(CARD_BG))
+                                        .hover(|style| style.bg(rgb(0x194abc)))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.send_files(device_id.clone(), cx)
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .pt_2()
+                            .child(badge_with_icon(
+                                "swap.svg",
+                                if can_send {
+                                    "互传可用"
+                                } else {
+                                    "互传不可用"
+                                },
+                            ))
+                            .child(badge_with_icon(
+                                "clipboard.svg",
+                                if device.capabilities.clipboard && self.settings.clipboard_enabled
+                                {
+                                    "剪贴板已启用"
+                                } else {
+                                    "剪贴板未启用"
+                                },
+                            )),
+                    ),
+            )
+            .when(can_send, |this| {
+                this.child(
+                    div()
+                        .id("file-drop-zone")
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_3()
+                        .px_3()
+                        .py_5()
+                        .rounded(px(11.0))
+                        .bg(gpui::linear_gradient(
+                            135.0,
+                            gpui::linear_color_stop(gpui::rgba(0xf5f9fba0), 0.0),
+                            gpui::linear_color_stop(gpui::rgba(0xdfeaf2ba), 1.0),
+                        ))
+                        .border_1()
+                        .border_color(rgb(0xc5d0dc))
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .text_center()
+                        .child(icon("upload.svg", 34.0, 0x668dc7))
+                        .child(
+                            div()
+                                .text_color(rgb(TEXT))
+                                .child("将文件拖拽至此，直接发送到设备"),
+                        )
+                        .child(
+                            outline_button("choose-files", "选择文件").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.send_files(choose_device.clone(), cx);
+                                },
+                            )),
+                        )
+                        .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
+                            let files: Vec<String> = paths
+                                .paths()
+                                .iter()
+                                .filter(|path| path.is_file())
+                                .map(|path| path.to_string_lossy().into_owned())
+                                .collect();
+                            this.send_paths(drop_device.clone(), files, cx);
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn quick_actions(&mut self, cx: &mut Context<Self>) -> Div {
         let download_dir = self
             .settings
             .download_dir()
@@ -897,141 +1128,151 @@ impl Root {
         card()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_3()
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child(device.name.clone()),
-                    )
-                    .child(div().flex_1())
-                    .child(button("send-files", "发送文件").bg(rgb(ACCENT)).on_click(
-                        cx.listener(move |this, _, _, cx| this.send_files(device_id.clone(), cx)),
-                    )),
-            )
-            .child(div().text_sm().text_color(rgb(MUTED)).child(format!(
-                "{} · {} · {} · {}",
-                device.kind_label(),
-                device.subtitle(),
-                if device.online { "在线" } else { "离线" },
-                if device.same_account {
-                    "同账号"
-                } else {
-                    "其他账号"
-                }
-            )))
-            .child(
-                div()
-                    .flex()
-                    .gap_3()
-                    .child(info_tile(
-                        "互传",
-                        if device.capabilities.file_transfer {
-                            "可用"
-                        } else {
-                            "不可用"
-                        },
-                    ))
-                    .child(info_tile(
-                        "剪贴板",
-                        if device.capabilities.clipboard {
-                            "可用"
-                        } else {
-                            "不可用"
-                        },
-                    ))
-                    .child(info_tile("接收目录", &download_dir)),
-            )
-            .child(
-                div()
-                    .id("file-drop-zone")
-                    .p_6()
-                    .rounded_lg()
-                    .border_2()
-                    .border_dashed()
-                    .border_color(rgb(BORDER))
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .text_center()
-                    .child("将文件或文件夹拖拽到这里，直接发送到手机")
-                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
-                        let files: Vec<String> = paths
-                            .paths()
-                            .iter()
-                            .filter(|path| path.is_file())
-                            .map(|path| path.to_string_lossy().into_owned())
-                            .collect();
-                        this.send_paths(drop_device.clone(), files, cx);
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
+                    .justify_between()
                     .gap_2()
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .child("最近传输"),
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child("跨设备剪贴板"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("支持文本、图片与文件同步"),
+                            ),
                     )
-                    .child(div().flex_1())
-                    .child(
-                        button("open-downloads", "打开接收目录").on_click(cx.listener({
-                            let download_dir = download_dir.clone();
-                            move |this, _, _, cx| this.open_path(&download_dir, cx)
-                        })),
-                    ),
+                    .child(self.clipboard_switch("quick-clipboard", cx)),
             )
-            .child(if transfers.is_empty() {
+            .child(
                 div()
-                    .p_4()
-                    .rounded_md()
-                    .bg(rgb(CARD_ALT))
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .child("还没有传输记录。点击「发送文件」或从手机分享文件到电脑。")
-                    .into_any_element()
-            } else {
+                    .id("quick-transfers")
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .pt_3()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.page = Page::Transfers;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child("最近传输"),
+                            )
+                            .child(
+                                div().text_xs().text_color(rgb(MUTED)).truncate().child(
+                                    self.transfers
+                                        .last()
+                                        .map(|transfer| {
+                                            format!(
+                                                "{} · {}",
+                                                transfer.file_name.as_deref().unwrap_or("文件"),
+                                                transfer.status_label()
+                                            )
+                                        })
+                                        .unwrap_or_else(|| "暂无传输记录".to_owned()),
+                                ),
+                            ),
+                    )
+                    .child(icon("chevron.svg", 14.0, MUTED)),
+            )
+            .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .children(
-                        transfers
-                            .into_iter()
-                            .map(|transfer| transfer_row_with_device(&transfer, &device.name, cx)),
-                    )
-                    .into_any_element()
-            })
-            .into_any_element()
+                    .border_t_1()
+                    .border_color(rgb(BORDER))
+                    .pt_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .child("接收目录"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .truncate()
+                                            .child(download_dir.clone()),
+                                    ),
+                            )
+                            .child(outline_button("quick-change-dir", "更改目录").on_click(
+                                cx.listener(|this, _, _, cx| this.change_download_dir(cx)),
+                            ))
+                            .child(
+                                div()
+                                    .id("quick-open-dir")
+                                    .p_1()
+                                    .cursor_pointer()
+                                    .rounded_md()
+                                    .hover(|style| style.bg(rgb(CARD_ALT)))
+                                    .child(icon("folder.svg", 18.0, MUTED))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_path(&download_dir, cx)
+                                    })),
+                            ),
+                    ),
+            )
     }
 
     fn transfers_view(&mut self, cx: &mut Context<Self>) -> Div {
-        let transfers = self.transfers.clone();
-        let device_names: Vec<(String, String)> = self
-            .devices
-            .iter()
-            .map(|device| (device.id.clone(), device.name.clone()))
-            .collect();
         let mut rows = Vec::new();
-        for transfer in transfers.iter().rev().take(50) {
-            let device_name = device_names
-                .iter()
-                .find(|(id, _)| id == &transfer.device_id)
-                .map(|(_, name)| name.clone())
-                .unwrap_or_else(|| "未知设备".to_owned());
-            rows.push(transfer_row_with_device(transfer, &device_name, cx).into_any_element());
+        for transfer in self.transfers.iter().rev() {
+            let device_name = transfer
+                .device_name
+                .as_deref()
+                .or_else(|| {
+                    self.devices
+                        .iter()
+                        .find(|device| device.id == transfer.device_id)
+                        .map(|device| device.name.as_str())
+                })
+                .unwrap_or("未知设备");
+            rows.push(transfer_row_inner(transfer, device_name, cx).into_any_element());
         }
         div()
             .flex()
             .flex_col()
-            .size_full()
+            .w_full()
             .child(page_header("传输记录", "电脑与手机之间的文件收发记录", cx))
             .child(
                 div()
@@ -1039,8 +1280,7 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .p_6()
-                    .overflow_scroll()
+                    .p_4()
                     .child(if rows.is_empty() {
                         card()
                             .text_sm()
@@ -1058,49 +1298,69 @@ impl Root {
             )
     }
 
-    fn clipboard_view(&mut self, cx: &mut Context<Self>) -> Div {
+    fn clipboard_switch(&self, id: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
         let enabled = self.settings.clipboard_enabled;
+        div()
+            .id(id)
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_shrink_0()
+            .text_xs()
+            .text_color(rgb(MUTED))
+            .child(if enabled { "已开启" } else { "已关闭" })
+            .child(
+                div()
+                    .w(px(39.0))
+                    .h(px(22.0))
+                    .rounded_full()
+                    .flex()
+                    .items_center()
+                    .px(px(2.0))
+                    .bg(rgb(if enabled { ACCENT } else { 0xadb9c4 }))
+                    .when(enabled, |this| this.justify_end())
+                    .child(div().size(px(18.0)).rounded_full().bg(rgb(CARD_BG))),
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_clipboard(cx)))
+    }
+
+    fn clipboard_view(&mut self, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
             .flex_col()
-            .size_full()
+            .w_full()
             .child(page_header("剪贴板", "跨设备复制粘贴", cx))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .p_6()
+                    .p_4()
                     .child(
                         card()
                             .flex()
-                            .items_center()
-                            .gap_4()
+                            .flex_col()
+                            .gap_2()
                             .child(
                                 div()
                                     .flex()
-                                    .flex_col()
-                                    .gap_1()
+                                    .items_center()
+                                    .gap_2()
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .child("跨设备剪贴板"),
                                     )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(rgb(MUTED))
-                                            .child("支持文本、图片以及从文件管理器复制的文件。"),
-                                    ),
+                                    .child(self.clipboard_switch("clipboard-toggle", cx)),
                             )
-                            .child(div().flex_1())
                             .child(
-                                button(
-                                    "clipboard-toggle",
-                                    if enabled { "已开启" } else { "已关闭" },
-                                )
-                                .bg(if enabled { rgb(GREEN) } else { rgb(CARD_ALT) })
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_clipboard(cx))),
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .child("支持文本、图片以及从文件管理器复制的文件。"),
                             ),
                     )
                     .child(
@@ -1132,6 +1392,120 @@ impl Root {
             )
     }
 
+    fn save_device_name(&mut self, cx: &mut Context<Self>) {
+        if self.saving_name {
+            return;
+        }
+        let Some(value) = self
+            .name_input
+            .as_ref()
+            .and_then(|input| input.read(cx).value())
+        else {
+            self.set_toast("请先完成输入法选字", cx);
+            return;
+        };
+        let value = value.trim().to_owned();
+        self.saving_name = true;
+        cx.notify();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let result = smol::unblock(move || {
+                client.call(
+                    "interconnect.setFeatureSetting",
+                    json!({"key": "deviceName", "value": value}),
+                )
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                this.saving_name = false;
+                match result {
+                    Ok(reply)
+                        if reply.get("accepted").and_then(Value::as_bool) == Some(true)
+                            && reply.get("deviceName").is_some() =>
+                    {
+                        this.settings.device_name = reply["deviceName"].as_str().map(str::to_owned);
+                        this.name_input = None;
+                        this.set_toast("设备名称已保存，将在重新连接时生效", cx);
+                    }
+                    Ok(_) => this.set_toast("守护进程未保存设备名称，请确认已更新到新版", cx),
+                    Err(error) => this.set_toast(format!("保存失败：{error}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn device_name_setting(&self, cx: &mut Context<Self>) -> Div {
+        let mut section = card()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child("设备名称"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("显示给手机的电脑名称，最多 48 个字符。留空使用默认名称。"),
+            );
+        if let Some(input) = &self.name_input {
+            section = section.child(input.clone()).child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(button("cancel-device-name", "取消").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            if !this.saving_name {
+                                this.name_input = None;
+                                cx.notify();
+                            }
+                        },
+                    )))
+                    .child(
+                        button(
+                            "save-device-name",
+                            if self.saving_name {
+                                "保存中…"
+                            } else {
+                                "保存"
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.save_device_name(cx))),
+                    ),
+            );
+        } else {
+            section = section.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div().flex_1().min_w_0().truncate().text_sm().child(
+                            self.settings
+                                .device_name
+                                .clone()
+                                .unwrap_or_else(|| "默认名称".into()),
+                        ),
+                    )
+                    .child(button("edit-device-name", "更改").flex_shrink_0().on_click(
+                        cx.listener(|this, _, window, cx| {
+                            let value = this.settings.device_name.clone().unwrap_or_default();
+                            let input = cx.new(|cx| name_input::NameInput::new(value, cx));
+                            input.read(cx).focus_handle().focus(window, cx);
+                            this.name_input = Some(input);
+                            cx.notify();
+                        }),
+                    )),
+            );
+        }
+        section
+    }
+
     fn settings_view(&mut self, cx: &mut Context<Self>) -> Div {
         let download_dir = self
             .settings
@@ -1142,7 +1516,7 @@ impl Root {
         div()
             .flex()
             .flex_col()
-            .size_full()
+            .w_full()
             .child(page_header("设置", "接收目录与连接选项", cx))
             .child(
                 div()
@@ -1150,8 +1524,8 @@ impl Root {
                     .flex()
                     .flex_col()
                     .gap_4()
-                    .p_6()
-                    .overflow_scroll()
+                    .p_4()
+                    .child(self.device_name_setting(cx))
                     .child(
                         card()
                             .flex()
@@ -1171,25 +1545,35 @@ impl Root {
                                         div()
                                             .flex()
                                             .flex_col()
+                                            .min_w_0()
+                                            .flex_1()
                                             .gap_1()
                                             .child(div().text_sm().child("接收目录"))
                                             .child(
                                                 div()
                                                     .text_xs()
                                                     .text_color(rgb(MUTED))
+                                                    .truncate()
                                                     .child(download_dir.clone()),
                                             ),
                                     )
-                                    .child(div().flex_1())
-                                    .child(button("change-download-dir", "更改").on_click(
-                                        cx.listener(|this, _, _, cx| this.change_download_dir(cx)),
-                                    ))
-                                    .child(button("open-download-dir", "打开").on_click(
-                                        cx.listener({
-                                            let download_dir = download_dir.clone();
-                                            move |this, _, _, cx| this.open_path(&download_dir, cx)
-                                        }),
-                                    )),
+                                    .child(
+                                        button("change-download-dir", "更改")
+                                            .flex_shrink_0()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.change_download_dir(cx)
+                                            })),
+                                    )
+                                    .child(
+                                        button("open-download-dir", "打开")
+                                            .flex_shrink_0()
+                                            .on_click(cx.listener({
+                                                let download_dir = download_dir.clone();
+                                                move |this, _, _, cx| {
+                                                    this.open_path(&download_dir, cx)
+                                                }
+                                            })),
+                                    ),
                             ),
                     )
                     .child(
@@ -1289,8 +1673,8 @@ fn page_header(title: &'static str, subtitle: &'static str, _cx: &mut Context<Ro
         .flex()
         .items_center()
         .gap_3()
-        .px_6()
-        .py_4()
+        .px_4()
+        .py_3()
         .border_b_1()
         .border_color(rgb(BORDER))
         .child(
@@ -1312,24 +1696,50 @@ fn page_header(title: &'static str, subtitle: &'static str, _cx: &mut Context<Ro
 fn card() -> Div {
     div()
         .p_4()
-        .rounded_lg()
-        .bg(rgb(CARD_BG))
+        .rounded(px(11.0))
+        .bg(gpui::linear_gradient(
+            135.0,
+            gpui::linear_color_stop(gpui::rgba(0xffffffef), 0.0),
+            gpui::linear_color_stop(gpui::rgba(0xeaf5fbcf), 1.0),
+        ))
         .border_1()
-        .border_color(rgb(BORDER))
+        .border_color(gpui::rgba(0xffffffdd))
+        .shadow_xs()
 }
 
-fn window_button(id: &'static str, label: &'static str) -> Stateful<Div> {
+fn window_button(id: &'static str, glyph: &'static str) -> Stateful<Div> {
     div()
         .id(id)
-        .w(px(44.0))
-        .h_full()
+        .size(px(23.0))
+        .rounded_full()
+        .hover(|style| style.bg(rgb(BORDER)))
         .flex()
         .items_center()
         .justify_center()
         .text_sm()
         .text_color(rgb(MUTED))
         .cursor_pointer()
-        .child(label)
+        .child(icon(glyph, 13.0, TEXT))
+}
+
+fn outline_button(id: &'static str, label: &'static str) -> Stateful<Div> {
+    button(id, label)
+        .flex_shrink_0()
+        .px_2()
+        .py_1()
+        .bg(rgb(CARD_BG))
+        .border_1()
+        .border_color(rgb(BORDER))
+        .hover(|style| style.bg(rgb(CARD_ALT)))
+}
+
+fn badge_with_icon(glyph: &'static str, label: &'static str) -> Div {
+    badge(label)
+        .flex()
+        .items_center()
+        .gap_1()
+        .child(icon(glyph, 12.0, ACCENT))
+        .flex_row_reverse()
 }
 
 fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
@@ -1357,33 +1767,19 @@ fn badge(label: &'static str) -> Div {
         .child(label)
 }
 
-fn info_tile(label: &'static str, value: &str) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .p_3()
-        .rounded_md()
-        .bg(rgb(CARD_ALT))
-        .child(div().text_xs().text_color(rgb(MUTED)).child(label))
-        .child(div().text_sm().child(value.to_owned()))
-}
-
 fn info_line(label: &'static str, value: impl Into<SharedString>) -> Div {
     div()
         .flex()
         .gap_3()
         .text_sm()
-        .child(div().w(px(100.0)).text_color(rgb(MUTED)).child(label))
-        .child(div().flex_1().child(value.into()))
-}
-
-fn transfer_row_with_device(
-    transfer: &Transfer,
-    device_name: &str,
-    cx: &mut Context<Root>,
-) -> AnyElement {
-    transfer_row_inner(transfer, device_name, cx).into_any_element()
+        .child(
+            div()
+                .w(px(60.0))
+                .flex_shrink_0()
+                .text_color(rgb(MUTED))
+                .child(label),
+        )
+        .child(div().min_w_0().flex_1().child(value.into()))
 }
 
 fn transfer_row_inner(transfer: &Transfer, device_name: &str, cx: &mut Context<Root>) -> Div {
@@ -1404,7 +1800,10 @@ fn transfer_row_inner(transfer: &Transfer, device_name: &str, cx: &mut Context<R
         _ => MUTED,
     };
     let operation_id = transfer.operation_id.clone();
-    let save_path = transfer.save_path.clone();
+    let save_path = transfer
+        .save_path
+        .clone()
+        .filter(|_| transfer.direction == "receive" && transfer.status == "completed");
     div()
         .p_3()
         .rounded_md()
@@ -1422,12 +1821,15 @@ fn transfer_row_inner(transfer: &Transfer, device_name: &str, cx: &mut Context<R
                 .child(
                     div()
                         .text_sm()
+                        .min_w_0()
+                        .truncate()
+                        .flex_1()
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .child(file_name),
                 )
-                .child(div().flex_1())
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_xs()
                         .text_color(rgb(status_color))
                         .child(transfer.status_label().to_owned()),
@@ -1438,6 +1840,10 @@ fn transfer_row_inner(transfer: &Transfer, device_name: &str, cx: &mut Context<R
             format_size(transfer.current_size),
             format_size(transfer.total_size)
         )))
+        .when_some(
+            transfer.updated_at_ms.and_then(format_transfer_date),
+            |this, date| this.child(div().text_xs().text_color(rgb(MUTED)).child(date)),
+        )
         .child(
             div()
                 .h(px(6.0))
@@ -1447,7 +1853,7 @@ fn transfer_row_inner(transfer: &Transfer, device_name: &str, cx: &mut Context<R
                 .child(
                     div()
                         .h_full()
-                        .w(px((percent / 100.0 * 520.0).max(0.0)))
+                        .w(gpui::relative(percent / 100.0))
                         .rounded_full()
                         .bg(rgb(if transfer.status == "failed" {
                             RED
@@ -1485,18 +1891,29 @@ fn transfer_row_inner(transfer: &Transfer, device_name: &str, cx: &mut Context<R
                             "打开位置",
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            let parent = Path::new(&path)
-                                .parent()
-                                .map(|parent| parent.to_string_lossy().into_owned())
-                                .unwrap_or(path.clone());
-                            this.open_path(&parent, cx);
+                            if Path::new(&path).is_dir() {
+                                this.open_path(&path, cx);
+                            } else {
+                                this.set_toast("接收目录已不存在", cx);
+                            }
                         })),
                     )
-                })
-                .when_some(transfer.error.clone(), |this, error| {
-                    this.child(div().text_xs().text_color(rgb(RED)).child(error))
                 }),
         )
+        .when_some(transfer.error.clone(), |this, error| {
+            this.child(div().text_xs().text_color(rgb(RED)).child(error))
+        })
+}
+
+fn fetch_transfer_history(client: &RpcClient) -> (Vec<Transfer>, u64) {
+    let Ok(reply) = client.call("interconnect.getTransferHistory", json!({})) else {
+        return (Vec::new(), 0);
+    };
+    let transfers = reply["transfers"]
+        .as_array()
+        .map(|records| records.iter().filter_map(Transfer::from_event).collect())
+        .unwrap_or_default();
+    (transfers, reply["revision"].as_u64().unwrap_or_default())
 }
 
 fn fetch_account(client: &RpcClient) -> AccountStatus {
@@ -1547,6 +1964,12 @@ fn main() {
         eprintln!("hyperconnect-gpui: 已经有一个实例在运行");
         std::process::exit(0);
     };
+    if std::env::args_os().any(|arg| arg == "--restart-daemon")
+        && let Err(error) = rpc::stop_daemon()
+    {
+        eprintln!("hyperconnect-gpui: {error:#}");
+        std::process::exit(1);
+    }
     let (client, events) = match RpcClient::connect() {
         Ok(connection) => connection,
         Err(error) => {
@@ -1555,23 +1978,38 @@ fn main() {
         }
     };
 
-    application().run(move |cx: &mut App| {
-        cx.set_app_identity("hyperconnect-gpui", "HyperConnect");
-        let bounds = Bounds::centered(None, size(px(1120.0), px(760.0)), cx);
-        let view = cx.new(|cx| Root::new(client.clone(), events.clone(), cx));
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(gpui::TitlebarOptions {
-                    title: Some("HyperConnect".into()),
+    application()
+        .with_assets(icons::Icons)
+        .run(move |cx: &mut App| {
+            cx.set_app_identity("hyperconnect-gpui", "HyperConnect");
+            let display = cx.primary_display();
+            let units = display.as_ref().map_or(PORTRAIT_DEFAULT_UNITS, |display| {
+                let screen = display.bounds().size;
+                ((f32::from(screen.height) - 96.0) / f32::from(PORTRAIT_RATIO.1))
+                    .min((f32::from(screen.width) - 32.0) / f32::from(PORTRAIT_RATIO.0))
+                    .floor()
+                    .clamp(1.0, PORTRAIT_DEFAULT_UNITS)
+            });
+            let display_id = display.map(|display| display.id());
+            let bounds = Bounds::centered(display_id, portrait_size(units), cx);
+            let view = cx.new(|cx| Root::new(client.clone(), events.clone(), cx));
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    display_id,
+                    window_min_size: Some(portrait_size(units.min(PORTRAIT_MIN_UNITS))),
+                    window_aspect_ratio: Some(PORTRAIT_RATIO),
+                    window_background: gpui::WindowBackgroundAppearance::Blurred,
+                    titlebar: Some(gpui::TitlebarOptions {
+                        title: Some("HyperConnect".into()),
+                        ..Default::default()
+                    }),
+                    window_decorations: Some(gpui::WindowDecorations::Client),
                     ..Default::default()
-                }),
-                window_decorations: Some(gpui::WindowDecorations::Client),
-                ..Default::default()
-            },
-            move |_, _| view,
-        )
-        .detach_and_log_err(cx);
-        cx.activate(true);
-    });
+                },
+                move |_, _| view,
+            )
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
 }

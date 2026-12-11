@@ -11,7 +11,36 @@ pub const ASSISTANT_PACKAGE: &str = "com.aios.osbot";
 pub const ASSISTANT_A2A: &str = "assistantA2a";
 pub const ASSISTANT_FILE: &str = "assistantFile";
 
+/// The Lyra physical handshake carries a platform label. Xiaomi's PC clients
+/// use platform labels such as `macOS standalone` / `Windows standalone`.
+/// Overrides are experimental and can affect peer authentication.
+pub fn platform_identity() -> String {
+    std::env::var("HYPERCONNECT_PLATFORM")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| match device_type() {
+            14 => "macOS standalone".to_owned(),
+            _ => "Linux standalone".to_owned(),
+        })
+}
+
+/// Xiaomi's PC device type. `4` is the regular PC profile; `21` is the
+/// compatibility PC profile used by some clients. Keep the original `14`
+/// profile by default for compatibility with existing peers.
+pub const LEGACY_DEVICE_TYPE: u64 = 14;
+
+pub fn device_type() -> u64 {
+    std::env::var("HYPERCONNECT_DEVICE_TYPE")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|value| matches!(value, 4 | 21 | 14))
+        .unwrap_or(LEGACY_DEVICE_TYPE)
+}
+
 pub fn local_device_name() -> String {
+    if let Some(name) = device_alias() {
+        return name;
+    }
     if let Ok(name) = std::fs::read_to_string("/etc/hostname") {
         let trimmed = name.trim();
         if !trimmed.is_empty() {
@@ -19,6 +48,17 @@ pub fn local_device_name() -> String {
         }
     }
     "Linux PC".to_owned()
+}
+
+pub(crate) fn device_alias() -> Option<String> {
+    let name = std::env::var("HYPERCONNECT_DEVICE_NAME").ok()?;
+    let name: String = name
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(48)
+        .collect();
+    (!name.is_empty()).then_some(name)
 }
 
 #[derive(Clone, Debug, Deserialize)]
