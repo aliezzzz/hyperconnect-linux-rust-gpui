@@ -1,6 +1,20 @@
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    sync::{Arc, OnceLock},
+};
 
-use gpui::{AssetSource, SharedString, Styled, Svg, px, rgb, svg};
+use gpui::{AssetSource, Image, ImageFormat, Img, SharedString, Styled, Svg, img, px, rgb, svg};
+
+pub const LOGO_PNG: &[u8] = include_bytes!("../../assets/hyperconnect-gpui.png");
+
+pub fn logo(size: f32) -> Img {
+    static LOGO: OnceLock<Arc<Image>> = OnceLock::new();
+    img(LOGO
+        .get_or_init(|| Arc::new(Image::from_bytes(ImageFormat::Png, LOGO_PNG.to_vec())))
+        .clone())
+    .size(px(size))
+    .flex_shrink_0()
+}
 
 macro_rules! icons {
     ($($name:literal => $shape:literal),+ $(,)?) => {
@@ -8,7 +22,7 @@ macro_rules! icons {
             fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
                 let svg = match path {
                     $($name => concat!(
-                        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">"#,
+                        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">"#,
                         $shape, "</svg>"
                     ),)+
                     _ => return Ok(None),

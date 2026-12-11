@@ -76,10 +76,7 @@ install -m755 $DIR/target/release/xiaomi-login-webkit %{buildroot}/opt/hyperconn
 install -m755 $DIR/target/release/mi-continuity-linux %{buildroot}/opt/hyperconnect-gpui/mi-continuity-linux
 install -m644 $DIR/LICENSE %{buildroot}/usr/share/licenses/hyperconnect-gpui/LICENSE
 install -m644 $DIR/assets/hyperconnect-gpui.svg %{buildroot}/usr/share/icons/hicolor/scalable/apps/hyperconnect-gpui.svg
-/usr/share/icons/hicolor/256x256/apps/hyperconnect-gpui.png
-/usr/share/licenses/hyperconnect-gpui/LICENSE
 install -m644 $DIR/assets/hyperconnect-gpui.png %{buildroot}/usr/share/icons/hicolor/256x256/apps/hyperconnect-gpui.png
-/usr/share/licenses/hyperconnect-gpui/LICENSE
 cat > %{buildroot}/usr/bin/hyperconnect-gpui <<'WRAPPER'
 #!/usr/bin/env bash
 exec /opt/hyperconnect-gpui/hyperconnect-gpui "\$@"

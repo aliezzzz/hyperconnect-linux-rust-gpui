@@ -4,11 +4,14 @@ mod login;
 mod model;
 mod name_input;
 mod rpc;
+mod tray;
 
 use std::{
     fs::{File, OpenOptions},
     os::fd::AsRawFd,
+    os::unix::fs::OpenOptionsExt,
     path::Path,
+    process::ExitCode,
     sync::Arc,
     time::Duration,
 };
@@ -16,8 +19,8 @@ use std::{
 use gpui::{
     AnyElement, App, Bounds, Context, Decorations, Div, ExternalPaths, IntoElement, MouseButton,
     ParentElement, PathPromptOptions, Render, ResizeEdge, SharedString, Stateful,
-    StatefulInteractiveElement, Styled, SystemNotification, Window, WindowBounds, WindowOptions,
-    div, prelude::*, px, rgb, size,
+    StatefulInteractiveElement, Styled, SystemNotification, Window, WindowBounds, WindowHandle,
+    WindowOptions, div, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 use icons::icon;
@@ -479,12 +482,12 @@ impl Root {
             .size_full()
             .bg(gpui::linear_gradient(
                 155.0,
-                gpui::linear_color_stop(gpui::rgba(0xe9eff7f7), 0.0),
-                gpui::linear_color_stop(gpui::rgba(0xf7f9fcfa), 1.0),
+                gpui::linear_color_stop(gpui::rgba(0xf1f7ffff), 0.0),
+                gpui::linear_color_stop(gpui::rgba(0xdce9f8ff), 1.0),
             ))
             .text_color(rgb(TEXT))
+            .font_family("MiSans")
             .when(client_decorations, |this| this.child(self.titlebar(cx)))
-            .child(self.account_header(cx))
             .child(
                 div()
                     .id(("page-content", self.page as usize))
@@ -494,7 +497,8 @@ impl Root {
                     .min_h_0()
                     .overflow_x_hidden()
                     .overflow_y_scroll()
-                    .child(div().flex_shrink_0().w_full().child(self.content(cx))),
+                    .child(div().flex_shrink_0().w_full().child(self.content(cx)))
+                    .child(div().h(px(4.0))),
             )
             .when_some(self.toast.clone(), |this, toast| {
                 this.child(
@@ -509,7 +513,7 @@ impl Root {
                         .child(toast),
                 )
             })
-            .child(self.bottom_nav(cx))
+            .child(div().px_3().pb_2().child(self.bottom_nav(cx)))
             .when(
                 client_decorations && !window.is_maximized() && !window.is_fullscreen(),
                 |this| this.child(self.resize_handles(cx)),
@@ -581,13 +585,6 @@ impl Root {
                     .h(px(16.0))
                     .occlude()
                     .cursor_nwse_resize()
-                    .flex()
-                    .items_end()
-                    .justify_end()
-                    .pr_1()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child("◢")
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|_, _, window, _| {
@@ -600,31 +597,77 @@ impl Root {
     fn titlebar(&self, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
-            .items_center()
-            .h(px(34.0))
+            .flex_col()
+            .h(px(70.0))
             .flex_shrink_0()
-            .bg(gpui::rgba(0xffffffaa))
-            .pr_2()
-            .gap_2()
-            .child(div().flex().items_center().flex_1().h_full().on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|_, _, window, _| window.start_window_move()),
-            ))
+            .bg(gpui::rgba(0xe6f0ff55))
+            .px_4()
+            .pt_1()
             .child(
-                window_button("window-minimize", "minus.svg").on_click(cx.listener(
-                    |_, _, window, _| {
-                        window.minimize_window();
-                        window.refresh();
-                    },
-                )),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(30.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_1()
+                            .h_full()
+                            .text_size(px(18.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(icons::logo(22.0))
+                            .child("HyperConnect")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _, window, _| window.start_window_move()),
+                            ),
+                    )
+                    .child(self.account_control(cx))
+                    .child(
+                        window_button("window-minimize", "minus.svg").on_click(cx.listener(
+                            |_, _, window, _| {
+                                window.minimize_window();
+                                window.refresh();
+                            },
+                        )),
+                    )
+                    .child(
+                        window_button("window-close", "close.svg")
+                            .on_click(cx.listener(|_, _, window, _| window.remove_window())),
+                    ),
             )
             .child(
-                window_button("window-close", "close.svg")
-                    .on_click(cx.listener(|_, _, window, _| window.remove_window())),
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .h(px(38.0))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .whitespace_nowrap()
+                            .child("Linux Continuity"),
+                    )
+                    .child(
+                        button("refresh-devices", "扫描设备")
+                            .flex_shrink_0()
+                            .py_1()
+                            .px_2()
+                            .rounded_full()
+                            .bg(gpui::rgba(0xffffffbb))
+                            .on_click(cx.listener(|this, _, _, cx| this.refresh_devices(cx))),
+                    ),
             )
     }
 
-    fn account_header(&self, cx: &mut Context<Self>) -> Div {
+    fn account_control(&self, cx: &mut Context<Self>) -> Stateful<Div> {
         let account_label = self
             .account
             .display_name
@@ -633,71 +676,33 @@ impl Root {
             .unwrap_or_else(|| "未登录".to_owned());
         let logged_in = self.account.logged_in;
         div()
+            .id("account-action")
             .flex()
-            .flex_shrink_0()
             .items_center()
-            .justify_between()
-            .gap_3()
-            .px(px(18.0))
-            .h(px(58.0))
-            .bg(gpui::rgba(0xffffffaa))
-            .border_b_1()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .text_xs()
+            .cursor_pointer()
+            .hover(|style| style.bg(rgb(CARD_ALT)))
+            .max_w(px(105.0))
+            .rounded_full()
+            .border_1()
             .border_color(rgb(BORDER))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_shrink_0()
-                    .child(
-                        div()
-                            .text_size(px(19.0))
-                            .line_height(px(24.0))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("HyperConnect"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child("Linux Continuity"),
-                    ),
-            )
-            .child(
-                div()
-                    .id("account-action")
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgb(CARD_ALT)))
-                    .min_w_0()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .child(
-                        div()
-                            .rounded_full()
-                            .bg(rgb(ACCENT_DIM))
-                            .p(px(2.0))
-                            .child(icon("account.svg", 12.0, ACCENT)),
-                    )
-                    .child(div().min_w_0().truncate().child(if logged_in {
-                        format!("{account_label} · 已登录")
-                    } else {
-                        "登录小米账号".to_owned()
-                    }))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.account.logged_in {
-                            this.page = Page::Settings;
-                            cx.notify();
-                        } else {
-                            this.start_login(cx);
-                        }
-                    })),
-            )
+            .child(icon("account.svg", 14.0, ACCENT))
+            .child(div().min_w_0().truncate().child(if logged_in {
+                account_label
+            } else {
+                "登录".to_owned()
+            }))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.account.logged_in {
+                    this.page = Page::Settings;
+                    cx.notify();
+                } else {
+                    this.start_login(cx);
+                }
+            }))
     }
 
     fn bottom_nav(&self, cx: &mut Context<Self>) -> Div {
@@ -705,9 +710,16 @@ impl Root {
             .flex()
             .flex_shrink_0()
             .px_3()
-            .bg(gpui::rgba(0xffffffbb))
-            .border_t_1()
-            .border_color(rgb(BORDER))
+            .py_2()
+            .gap_1()
+            .rounded(px(17.0))
+            .bg(gpui::rgba(0xf8fcffe6))
+            .border_1()
+            .border_color(gpui::rgba(0xffffffcc))
+            .shadow(vec![
+                gpui::BoxShadow::new(px(0.0), px(5.0), gpui::rgba(0x55718e20).into())
+                    .blur_radius(px(16.0)),
+            ])
             .child(self.nav_item(Page::Devices, "设备", "phone.svg", cx))
             .child(self.nav_item(Page::Transfers, "记录", "history.svg", cx))
             .child(self.nav_item(Page::Clipboard, "剪贴板", "clipboard.svg", cx))
@@ -728,24 +740,22 @@ impl Root {
             .flex()
             .flex_col()
             .items_center()
-            .gap_1()
-            .pb_2()
+            .gap(px(3.0))
+            .py_1()
+            .rounded(px(9.0))
             .text_xs()
             .text_color(if active { rgb(ACCENT) } else { rgb(MUTED) })
+            .when(active, |this| {
+                this.bg(gpui::rgba(0xe6efffea))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+            })
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(CARD_ALT)))
+            .hover(|style| style.bg(rgb(0xeaf1f7)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.page = page;
                 cx.notify();
             }))
-            .child(
-                div()
-                    .w(px(60.0))
-                    .h(px(2.0))
-                    .rounded_full()
-                    .when(active, |this| this.bg(rgb(ACCENT))),
-            )
-            .child(icon(glyph, 20.0, if active { ACCENT } else { MUTED }))
+            .child(icon(glyph, 19.0, if active { ACCENT } else { MUTED }))
             .child(label)
     }
 
@@ -911,7 +921,10 @@ impl Root {
             .flex_col()
             .w_full()
             .gap_4()
-            .p_4()
+            .px_4()
+            .pb_4()
+            .pt_2()
+            .child(self.device_presence_row(cx))
             .when_some(cert_error, |this, error| {
                 this.child(
                     card()
@@ -948,13 +961,28 @@ impl Root {
                 this.child(div().text_sm().text_color(rgb(MUTED)).child("其他设备"))
                     .children(device_cards)
             })
-            .child(
-                div().flex().justify_end().child(
-                    button("refresh-devices", "扫描设备")
-                        .bg(rgb(0xe3ebf4))
-                        .on_click(cx.listener(|this, _, _, cx| this.refresh_devices(cx))),
-                ),
-            )
+    }
+
+    fn device_presence_row(&self, _cx: &mut Context<Self>) -> Div {
+        let device = self
+            .devices
+            .iter()
+            .find(|device| Some(device.id.as_str()) == self.selected_device.as_deref())
+            .or(self.devices.first());
+        div().flex().items_center().gap_2().h(px(34.0)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1()
+                .rounded_full()
+                .bg(rgb(0x2868db))
+                .text_sm()
+                .text_color(rgb(CARD_BG))
+                .child(div().size(px(6.0)).rounded_full().bg(rgb(0x73e6ae)))
+                .child(device.map_or("未发现设备".to_owned(), |device| device.name.clone())),
+        )
     }
 
     fn device_detail(&mut self, device: &Device, cx: &mut Context<Self>) -> AnyElement {
@@ -987,12 +1015,12 @@ impl Root {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .size(px(47.0))
-                                    .rounded_lg()
-                                    .bg(rgb(ACCENT_DIM))
+                                    .size(px(48.0))
+                                    .rounded(px(12.0))
+                                    .bg(gpui::rgba(0xe4efffbb))
                                     .border_1()
-                                    .border_color(rgb(0xc7d8ec))
-                                    .child(icon("phone.svg", 30.0, 0x43617b)),
+                                    .border_color(gpui::rgba(0xa7c2e4e0))
+                                    .child(icon("phone.svg", 31.0, 0x3d6086)),
                             )
                             .child(
                                 div()
@@ -1002,8 +1030,8 @@ impl Root {
                                     .flex_col()
                                     .child(
                                         div()
-                                            .text_size(px(19.0))
-                                            .line_height(px(25.0))
+                                            .text_size(px(21.0))
+                                            .line_height(px(27.0))
                                             .truncate()
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .child(device.name.clone()),
@@ -1014,7 +1042,7 @@ impl Root {
                                             .flex()
                                             .items_center()
                                             .gap_1()
-                                            .text_xs()
+                                            .text_sm()
                                             .text_color(rgb(MUTED))
                                             .child(div().min_w_0().truncate().child(subtitle))
                                             .child(div().flex_shrink_0().child(if device.online {
@@ -1037,7 +1065,10 @@ impl Root {
                                 this.child(
                                     button("send-files", "发送")
                                         .flex_shrink_0()
-                                        .bg(rgb(ACCENT))
+                                        .px(px(14.0))
+                                        .py(px(10.0))
+                                        .rounded(px(9.0))
+                                        .bg(rgb(0x2768dc))
                                         .text_color(rgb(CARD_BG))
                                         .hover(|style| style.bg(rgb(0x194abc)))
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -1051,7 +1082,7 @@ impl Root {
                             .flex()
                             .flex_wrap()
                             .gap_2()
-                            .pt_2()
+                            .pt(px(10.0))
                             .child(badge_with_icon(
                                 "swap.svg",
                                 if can_send {
@@ -1071,31 +1102,40 @@ impl Root {
                             )),
                     ),
             )
-            .when(can_send, |this| {
-                this.child(
+            .child(
+                card().flex().flex_col().gap_3().child(
                     div()
                         .id("file-drop-zone")
                         .flex()
                         .flex_col()
                         .items_center()
-                        .gap_3()
+                        .gap_2()
                         .px_3()
                         .py_5()
-                        .rounded(px(11.0))
-                        .bg(gpui::linear_gradient(
-                            135.0,
-                            gpui::linear_color_stop(gpui::rgba(0xf5f9fba0), 0.0),
-                            gpui::linear_color_stop(gpui::rgba(0xdfeaf2ba), 1.0),
-                        ))
+                        .rounded(px(16.0))
+                        .bg(gpui::rgba(0xf5faffb0))
                         .border_1()
-                        .border_color(rgb(0xc5d0dc))
+                        .border_dashed()
+                        .border_color(rgb(0xb2ccec))
                         .text_sm()
                         .text_color(rgb(MUTED))
                         .text_center()
-                        .child(icon("upload.svg", 34.0, 0x668dc7))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(40.0))
+                                .rounded_lg()
+                                .bg(rgb(0xeaf3ff))
+                                .border_1()
+                                .border_color(rgb(0xc9def9))
+                                .child(icon("upload.svg", 24.0, ACCENT)),
+                        )
                         .child(
                             div()
                                 .text_color(rgb(TEXT))
+                                .font_weight(gpui::FontWeight::MEDIUM)
                                 .child("将文件拖拽至此，直接发送到设备"),
                         )
                         .child(
@@ -1114,8 +1154,8 @@ impl Root {
                                 .collect();
                             this.send_paths(drop_device.clone(), files, cx);
                         })),
-                )
-            })
+                ),
+            )
             .into_any_element()
     }
 
@@ -1133,8 +1173,8 @@ impl Root {
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
                     .gap_2()
+                    .child(icon("clipboard.svg", 20.0, ACCENT))
                     .child(
                         div()
                             .flex()
@@ -1156,50 +1196,6 @@ impl Root {
                             ),
                     )
                     .child(self.clipboard_switch("quick-clipboard", cx)),
-            )
-            .child(
-                div()
-                    .id("quick-transfers")
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .pt_3()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.page = Page::Transfers;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .child("最近传输"),
-                            )
-                            .child(
-                                div().text_xs().text_color(rgb(MUTED)).truncate().child(
-                                    self.transfers
-                                        .last()
-                                        .map(|transfer| {
-                                            format!(
-                                                "{} · {}",
-                                                transfer.file_name.as_deref().unwrap_or("文件"),
-                                                transfer.status_label()
-                                            )
-                                        })
-                                        .unwrap_or_else(|| "暂无传输记录".to_owned()),
-                                ),
-                            ),
-                    )
-                    .child(icon("chevron.svg", 14.0, MUTED)),
             )
             .child(
                 div()
@@ -1312,15 +1308,15 @@ impl Root {
             .child(if enabled { "已开启" } else { "已关闭" })
             .child(
                 div()
-                    .w(px(39.0))
-                    .h(px(22.0))
+                    .w(px(37.0))
+                    .h(px(20.0))
                     .rounded_full()
                     .flex()
                     .items_center()
                     .px(px(2.0))
                     .bg(rgb(if enabled { ACCENT } else { 0xadb9c4 }))
                     .when(enabled, |this| this.justify_end())
-                    .child(div().size(px(18.0)).rounded_full().bg(rgb(CARD_BG))),
+                    .child(div().size(px(16.0)).rounded_full().bg(rgb(CARD_BG))),
             )
             .on_click(cx.listener(|this, _, _, cx| this.toggle_clipboard(cx)))
     }
@@ -1512,7 +1508,6 @@ impl Root {
             .download_dir()
             .unwrap_or("~/Downloads/HyperConnect")
             .to_owned();
-        let clipboard = self.settings.clipboard_enabled;
         div()
             .flex()
             .flex_col()
@@ -1583,35 +1578,21 @@ impl Root {
                             .gap_3()
                             .child(
                                 div()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .child("内容同步"),
-                            )
-                            .child(
-                                div()
                                     .flex()
                                     .items_center()
-                                    .gap_3()
+                                    .gap_2()
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .child(div().text_sm().child("跨设备剪贴板"))
-                                            .child(div().text_xs().text_color(rgb(MUTED)).child(
-                                                if clipboard { "已开启" } else { "已关闭" },
-                                            )),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .child("跨设备剪贴板"),
                                     )
-                                    .child(div().flex_1())
-                                    .child(
-                                        button(
-                                            "settings-clipboard",
-                                            if clipboard { "关闭" } else { "开启" },
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| this.toggle_clipboard(cx)),
-                                        ),
-                                    ),
-                            ),
+                                    .child(self.clipboard_switch("settings-clipboard", cx)),
+                            )
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(
+                                "同步文本、图片和从文件管理器复制的文件。关闭不影响文件互传。",
+                            )),
                     )
                     .child(
                         card()
@@ -1695,16 +1676,21 @@ fn page_header(title: &'static str, subtitle: &'static str, _cx: &mut Context<Ro
 
 fn card() -> Div {
     div()
-        .p_4()
-        .rounded(px(11.0))
+        .p(px(18.0))
+        .rounded(px(18.0))
         .bg(gpui::linear_gradient(
             135.0,
-            gpui::linear_color_stop(gpui::rgba(0xffffffef), 0.0),
-            gpui::linear_color_stop(gpui::rgba(0xeaf5fbcf), 1.0),
+            gpui::linear_color_stop(gpui::rgba(0xffffffff), 0.0),
+            gpui::linear_color_stop(gpui::rgba(0xf3f9fdec), 1.0),
         ))
         .border_1()
-        .border_color(gpui::rgba(0xffffffdd))
-        .shadow_xs()
+        .border_color(gpui::rgba(0xf6fcffee))
+        .shadow(vec![
+            gpui::BoxShadow::new(px(0.0), px(4.0), gpui::rgba(0x43597418).into())
+                .blur_radius(px(12.0)),
+            gpui::BoxShadow::new(px(0.0), px(1.0), gpui::rgba(0xffffff80).into())
+                .blur_radius(px(2.0)),
+        ])
 }
 
 fn window_button(id: &'static str, glyph: &'static str) -> Stateful<Div> {
@@ -1738,7 +1724,8 @@ fn badge_with_icon(glyph: &'static str, label: &'static str) -> Div {
         .flex()
         .items_center()
         .gap_1()
-        .child(icon(glyph, 12.0, ACCENT))
+        .bg(rgb(0xddebf9))
+        .child(icon(glyph, 14.0, 0x386a9b))
         .flex_row_reverse()
 }
 
@@ -1804,15 +1791,16 @@ fn transfer_row_inner(transfer: &Transfer, device_name: &str, cx: &mut Context<R
         .save_path
         .clone()
         .filter(|_| transfer.direction == "receive" && transfer.status == "completed");
-    div()
-        .p_3()
-        .rounded_md()
-        .bg(rgb(CARD_ALT))
-        .border_1()
-        .border_color(rgb(BORDER))
+    let date = transfer.updated_at_ms.and_then(format_transfer_date);
+    let details = format!(
+        "{direction} · {device_name} · {} / {}",
+        format_size(transfer.current_size),
+        format_size(transfer.total_size)
+    );
+    card()
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(px(10.0))
         .child(
             div()
                 .flex()
@@ -1835,33 +1823,29 @@ fn transfer_row_inner(transfer: &Transfer, device_name: &str, cx: &mut Context<R
                         .child(transfer.status_label().to_owned()),
                 ),
         )
-        .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-            "{direction} · {device_name} · {} / {}",
-            format_size(transfer.current_size),
-            format_size(transfer.total_size)
-        )))
-        .when_some(
-            transfer.updated_at_ms.and_then(format_transfer_date),
-            |this, date| this.child(div().text_xs().text_color(rgb(MUTED)).child(date)),
-        )
         .child(
             div()
-                .h(px(6.0))
-                .w_full()
-                .rounded_full()
-                .bg(rgb(BORDER))
-                .child(
-                    div()
-                        .h_full()
-                        .w(gpui::relative(percent / 100.0))
-                        .rounded_full()
-                        .bg(rgb(if transfer.status == "failed" {
-                            RED
-                        } else {
-                            ACCENT
-                        })),
-                ),
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .truncate()
+                .child(details),
         )
+        .when(!transfer.terminal(), |this| {
+            this.child(
+                div()
+                    .h(px(3.0))
+                    .w_full()
+                    .rounded_full()
+                    .bg(rgb(0xdde6ef))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(percent / 100.0))
+                            .rounded_full()
+                            .bg(rgb(ACCENT)),
+                    ),
+            )
+        })
         .child(
             div()
                 .flex()
@@ -1871,7 +1855,7 @@ fn transfer_row_inner(transfer: &Transfer, device_name: &str, cx: &mut Context<R
                     div()
                         .text_xs()
                         .text_color(rgb(MUTED))
-                        .child(format!("{}%", transfer.progress)),
+                        .child(date.unwrap_or_else(|| format!("{}%", transfer.progress))),
                 )
                 .child(div().flex_1())
                 .when(
@@ -1942,74 +1926,178 @@ fn fetch_settings(client: &RpcClient) -> FeatureSettings {
         .unwrap_or_default()
 }
 
-fn acquire_instance_lock() -> Option<File> {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    let path = base.join(format!("hyperconnect-gpui-{}.lock", unsafe {
-        libc::getuid()
-    }));
+fn acquire_instance_lock() -> std::io::Result<Option<File>> {
     let file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(path)
-        .ok()?;
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(tray::runtime_path(".lock"))?;
     let result = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    (result == 0).then_some(file)
+    if result == 0 {
+        return Ok(Some(file));
+    }
+    let error = std::io::Error::last_os_error();
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        Ok(None)
+    } else {
+        Err(error)
+    }
 }
 
-fn main() {
-    let Some(_instance_lock) = acquire_instance_lock() else {
-        eprintln!("hyperconnect-gpui: 已经有一个实例在运行");
-        std::process::exit(0);
+fn main_window_options(cx: &App) -> WindowOptions {
+    static LOGO: std::sync::OnceLock<Arc<image::RgbaImage>> = std::sync::OnceLock::new();
+    let icon = LOGO.get_or_init(|| {
+        Arc::new(
+            image::load_from_memory_with_format(icons::LOGO_PNG, image::ImageFormat::Png)
+                .expect("embedded application PNG must decode")
+                .into_rgba8(),
+        )
+    });
+    let display = cx.primary_display();
+    let units = display.as_ref().map_or(PORTRAIT_DEFAULT_UNITS, |display| {
+        let screen = display.bounds().size;
+        ((f32::from(screen.height) - 96.0) / f32::from(PORTRAIT_RATIO.1))
+            .min((f32::from(screen.width) - 32.0) / f32::from(PORTRAIT_RATIO.0))
+            .floor()
+            .clamp(1.0, PORTRAIT_DEFAULT_UNITS)
+    });
+    let display_id = display.map(|display| display.id());
+    let bounds = Bounds::centered(display_id, portrait_size(units), cx);
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id,
+        window_min_size: Some(portrait_size(units.min(PORTRAIT_MIN_UNITS))),
+        window_aspect_ratio: Some(PORTRAIT_RATIO),
+        window_background: gpui::WindowBackgroundAppearance::Blurred,
+        titlebar: Some(gpui::TitlebarOptions {
+            title: Some("HyperConnect".into()),
+            ..Default::default()
+        }),
+        window_decorations: Some(gpui::WindowDecorations::Client),
+        app_id: Some("hyperconnect-gpui".into()),
+        icon: Some(icon.clone()),
+        ..Default::default()
+    }
+}
+
+fn present_window(
+    handle: WindowHandle<Root>,
+    token: Option<String>,
+    cx: &mut gpui::AsyncApp,
+) -> anyhow::Result<()> {
+    handle.update(cx, |_, window, _| match token {
+        Some(token) => window.activate_window_with_token(token),
+        None => window.activate_window(),
+    })
+}
+
+fn main() -> ExitCode {
+    let restart = std::env::args_os().any(|arg| arg == "--restart-daemon");
+    let _instance_lock = match acquire_instance_lock() {
+        Ok(Some(lock)) => lock,
+        Ok(None) if !restart && tray::activate_existing() => return ExitCode::SUCCESS,
+        Ok(None) => {
+            if restart {
+                eprintln!("hyperconnect-gpui: 请先从托盘选择「退出界面」，再重启后台");
+            } else {
+                eprintln!("hyperconnect-gpui: 已经有一个实例在运行，但无法激活它");
+            }
+            return ExitCode::FAILURE;
+        }
+        Err(error) => {
+            eprintln!("hyperconnect-gpui: 无法获取界面实例锁：{error}");
+            return ExitCode::FAILURE;
+        }
     };
-    if std::env::args_os().any(|arg| arg == "--restart-daemon")
-        && let Err(error) = rpc::stop_daemon()
-    {
+
+    let gui = application().with_assets(icons::Icons);
+    let (sender, commands) = async_channel::unbounded();
+    let activation_socket = match tray::ActivationSocket::bind() {
+        Ok(socket) => Some(socket),
+        Err(error) => {
+            eprintln!("[tray] Cannot bind activation socket: {error}");
+            None
+        }
+    };
+    let _activation_task = activation_socket
+        .as_ref()
+        .map(|socket| smol::spawn(tray::listen(socket.listener.clone(), sender.clone())));
+
+    if restart && let Err(error) = rpc::stop_daemon() {
         eprintln!("hyperconnect-gpui: {error:#}");
-        std::process::exit(1);
+        return ExitCode::FAILURE;
     }
     let (client, events) = match RpcClient::connect() {
         Ok(connection) => connection,
         Err(error) => {
             eprintln!("hyperconnect-gpui: {error:#}");
-            std::process::exit(1);
+            return ExitCode::FAILURE;
         }
     };
 
-    application()
-        .with_assets(icons::Icons)
-        .run(move |cx: &mut App| {
-            cx.set_app_identity("hyperconnect-gpui", "HyperConnect");
-            let display = cx.primary_display();
-            let units = display.as_ref().map_or(PORTRAIT_DEFAULT_UNITS, |display| {
-                let screen = display.bounds().size;
-                ((f32::from(screen.height) - 96.0) / f32::from(PORTRAIT_RATIO.1))
-                    .min((f32::from(screen.width) - 32.0) / f32::from(PORTRAIT_RATIO.0))
-                    .floor()
-                    .clamp(1.0, PORTRAIT_DEFAULT_UNITS)
-            });
-            let display_id = display.map(|display| display.id());
-            let bounds = Bounds::centered(display_id, portrait_size(units), cx);
-            let view = cx.new(|cx| Root::new(client.clone(), events.clone(), cx));
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    display_id,
-                    window_min_size: Some(portrait_size(units.min(PORTRAIT_MIN_UNITS))),
-                    window_aspect_ratio: Some(PORTRAIT_RATIO),
-                    window_background: gpui::WindowBackgroundAppearance::Blurred,
-                    titlebar: Some(gpui::TitlebarOptions {
-                        title: Some("HyperConnect".into()),
-                        ..Default::default()
-                    }),
-                    window_decorations: Some(gpui::WindowDecorations::Client),
-                    ..Default::default()
-                },
-                move |_, _| view,
-            )
-            .detach_and_log_err(cx);
-            cx.activate(true);
-        });
+    let tray_service = match tray::register(sender) {
+        Ok(service) => Some(service),
+        Err(error) => {
+            eprintln!("[tray] StatusNotifierItem is unavailable: {error}");
+            None
+        }
+    };
+    let has_tray = tray_service.is_some();
+
+    gui.run(move |cx: &mut App| {
+        cx.set_app_identity("hyperconnect-gpui", "HyperConnect");
+        if has_tray {
+            cx.set_quit_mode(gpui::QuitMode::Explicit);
+        }
+        // Keep one Root and one RPC event consumer while the UI is in the tray.
+        let view = cx.new(|cx| Root::new(client, events, cx));
+        let initial_view = view.clone();
+        let initial_window = cx.open_window(main_window_options(cx), move |_, _| initial_view);
+        cx.spawn(async move |cx| {
+            let mut handle = match initial_window.await {
+                Ok(handle) => handle,
+                Err(error) => {
+                    eprintln!("hyperconnect-gpui: 无法打开主界面：{error:#}");
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+            };
+            while let Ok(command) = commands.recv().await {
+                match command {
+                    tray::Command::Open(token) => {
+                        if present_window(handle, token.clone(), cx).is_ok() {
+                            continue;
+                        }
+                        let options = cx.update(|cx| main_window_options(cx));
+                        let view = view.clone();
+                        match cx.open_window(options, move |_, _| view).await {
+                            Ok(window) => {
+                                handle = window;
+                                let _ = present_window(handle, token, cx);
+                            }
+                            Err(error) => {
+                                eprintln!("hyperconnect-gpui: 无法打开主界面：{error:#}");
+                            }
+                        }
+                    }
+                    tray::Command::Quit => {
+                        cx.update(|cx| cx.quit());
+                        break;
+                    }
+                    tray::Command::Unavailable => {
+                        cx.update(|cx| {
+                            cx.set_quit_mode(gpui::QuitMode::LastWindowClosed);
+                            if cx.windows().is_empty() {
+                                cx.quit();
+                            }
+                        });
+                    }
+                }
+            }
+        })
+        .detach();
+    });
+    ExitCode::SUCCESS
 }

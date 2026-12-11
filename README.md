@@ -183,7 +183,7 @@ HYPERCONNECT_DEBUG=1 cargo run -p hyperconnect-gpui
 - 不含 Windows 专有免 ADB 投屏驱动、`aisearch.exe` 本地检索和在线自动更新。
 - 默认使用原有的 `14` / `macOS standalone` 兼容配置。部分 HyperOS 版本可能显示为 MacBook；PC 类型仍是实验选项。
 - 小米登录页、验证码和接口可能随官方调整而变化，登录窗口是最容易受影响的部分。
-- 系统托盘尚未实现；关闭窗口后守护进程继续运行，但没有常驻托盘入口。
+- 系统托盘需要桌面提供 StatusNotifierItem 支持（GNOME 可使用 AppIndicator 扩展）。没有可用托盘时，关窗会退出界面，守护进程仍继续运行。
 - 手动 IP 探测的守护进程 RPC 已提供（`interconnect.probeDeviceIp`），GPUI 界面暂未提供输入框；mDNS 被屏蔽时可先用其他客户端/脚本调用。
 
 ---
